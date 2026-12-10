@@ -49,7 +49,8 @@ class RiskAgent:
         self.limits = limits or RiskLimits()
 
     def check(self, signal: dict[str, Any], account: dict[str, Any],
-              ctx: dict[str, Any] | None = None) -> RiskResult:
+              ctx: dict[str, Any] | None = None,
+              *, statistical_gates: bool = True) -> RiskResult:
         ctx = ctx or {}
         limits = self.limits
         reasons: list[str] = []
@@ -67,19 +68,20 @@ class RiskAgent:
         if float(signal.get("limit_up_distance", 1)) <= 0 or float(signal.get("limit_down_distance", 1)) <= 0:
             reasons.append("涨跌停无法成交")
 
-        if confidence < limits.min_confidence:
-            reasons.append(f"置信分 {confidence:.2f} 低于阈值 {limits.min_confidence:.2f}")
-        samples = int(signal.get("signal_samples", 0))
-        wins = int(signal.get("signal_wins", 0))
-        if samples < limits.min_samples:
-            reasons.append(f"信号样本 {samples} < {limits.min_samples}，仅观察")
-        else:
-            lower = wilson_lower_bound(wins, samples)
-            if lower < limits.wilson_min:
-                reasons.append(f"胜率 Wilson 下界 {lower:.2f} < {limits.wilson_min:.2f}")
-        payoff = float(signal.get("payoff_ratio", 0.0))
-        if payoff < limits.payoff_min:
-            reasons.append(f"盈亏比 {payoff:.2f} < {limits.payoff_min:.2f}")
+        if statistical_gates:
+            if confidence < limits.min_confidence:
+                reasons.append(f"置信分 {confidence:.2f} 低于阈值 {limits.min_confidence:.2f}")
+            samples = int(signal.get("signal_samples", 0))
+            wins = int(signal.get("signal_wins", 0))
+            if samples < limits.min_samples:
+                reasons.append(f"信号样本 {samples} < {limits.min_samples}，仅观察")
+            else:
+                lower = wilson_lower_bound(wins, samples)
+                if lower < limits.wilson_min:
+                    reasons.append(f"胜率 Wilson 下界 {lower:.2f} < {limits.wilson_min:.2f}")
+            payoff = float(signal.get("payoff_ratio", 0.0))
+            if payoff < limits.payoff_min:
+                reasons.append(f"盈亏比 {payoff:.2f} < {limits.payoff_min:.2f}")
 
         drawdown = float(account.get("drawdown", 0.0))
         if drawdown <= limits.drawdown_halt:

@@ -21,14 +21,21 @@ class DailyBundle:
     orders: list[ConditionalOrder] = field(default_factory=list)
     alerts: list[dict[str, Any]] = field(default_factory=list)
     risk_log: list[dict[str, Any]] = field(default_factory=list)
+    agent_state: Any | None = None
 
 
 class DailyRunner:
     def __init__(self, source: AStockDataSource | None = None,
-                 risk: RiskAgent | None = None, store: PITStore | None = None):
+                 risk: RiskAgent | None = None, store: PITStore | None = None,
+                 *, agents_enabled: bool = True):
         self.source = source
         self.risk = risk or RiskAgent()
         self.store = store
+        self.agents_enabled = agents_enabled
+        self.agent_orchestrator = None
+        if agents_enabled:
+            from ..agents.orchestrator import AgentOrchestrator  # noqa: PLC0415
+            self.agent_orchestrator = AgentOrchestrator(store=store)
 
     def _primary_strategy(self, fused: dict[str, Any], row: dict[str, Any]) -> str:
         preferred = str(row.get("strategy_id", ""))
@@ -68,7 +75,8 @@ class DailyRunner:
 
     def run(self, research_rows: list[dict[str, Any]], trade_date: str,
             account: AccountLedger, *, mark_prices: dict[str, float] | None = None,
-            ctx: dict[str, Any] | None = None) -> DailyBundle:
+            ctx: dict[str, Any] | None = None, paper: bool = False) -> DailyBundle:
+        """paper=True 用于首日模拟盘：跳过统计门槛，硬风控仍全部执行。"""
         ctx = ctx or {}
         snapshot = account.snapshot(mark_prices)
         bundle = DailyBundle(trade_date=trade_date)
@@ -79,9 +87,14 @@ class DailyRunner:
             fused = fuse(outputs)
             strategy = self._primary_strategy(fused, row)
             signal = self._signal(row, fused, strategy)
+            if paper:
+                # 首日模拟：用较低的研究分门槛，但黑名单/硬风控仍一票否决。
+                signal["research_passed"] = (
+                    not fused["risk_flags"] and fused["composite_score"] >= 0.5
+                )
             risk: RiskResult = self.risk.check(signal, snapshot, {
                 **ctx, "new_orders_today": new_orders,
-            })
+            }, statistical_gates=not paper)
             card = {
                 "stock_code": signal["stock_code"],
                 "name": row.get("name", ""),
@@ -93,28 +106,35 @@ class DailyRunner:
                 "risk_flags": fused["risk_flags"],
                 "risk_reasons": risk.reasons,
                 "risk_warnings": risk.warnings,
-                "status": "待交易评估" if risk.passed and signal["research_passed"]
-                          and signal["signal_stats_passed"] else "仅观察",
+                "status": ("模拟盘候选" if paper else "待交易评估")
+                          if risk.passed and signal["research_passed"]
+                          and (signal["signal_stats_passed"] or paper) else "仅观察",
             }
             bundle.signal_cards.append(card)
 
             flow = next((o for o in outputs if o.strategy_id == "institutional_flow"), None)
             if flow and (any("出货" in f for f in flow.risk_flags) or flow.raw_score < 0.3):
+                hard_veto = bool(flow.risk_flags)
                 bundle.alerts.append({
                     "stock_code": signal["stock_code"],
-                    "alert_type": "资金风险预警",
+                    "alert_type": "资金出货预警" if hard_veto else "资金共识分偏低",
                     "evidence": flow.evidence,
-                    "action": "禁止生成买入条件单，已有持仓触发减仓/止损检查",
+                    "action": ("禁止生成买入条件单，已有持仓触发减仓/止损检查"
+                               if hard_veto else
+                               "资金证据不足，降低置信；模拟候选可继续观察，实盘须二次验证"),
                 })
 
-            if card["status"] != "待交易评估":
+            if card["status"] not in ("待交易评估", "模拟盘候选"):
+                reasons = list(risk.reasons)
+                if not signal["research_passed"]:
+                    reasons.append("研究得分/置信分不足")
+                if not paper and not signal["signal_stats_passed"]:
+                    reasons.append(
+                        f"信号样本 {signal['signal_samples']}，"
+                        f"Wilson 下界 {signal['wilson_lower']:.2f}，"
+                        f"盈亏比 {signal['payoff_ratio']:.2f}")
                 bundle.watchlist.append({
-                    "stock_code": signal["stock_code"],
-                    "reasons": (risk.reasons or [])
-                    + ([] if signal["research_passed"] else ["研究得分/置信分不足"])
-                    + ([] if signal["signal_stats_passed"] else [
-                        f"信号样本 {signal['signal_samples']}，Wilson 下界 {signal['wilson_lower']:.2f}，"
-                        f"盈亏比 {signal['payoff_ratio']:.2f}"]),
+                    "stock_code": signal["stock_code"], "reasons": reasons,
                 })
                 bundle.risk_log.append({
                     "stock_code": signal["stock_code"], "passed": False,
@@ -124,7 +144,7 @@ class DailyRunner:
 
             order = generate_order(signal, snapshot, risk, {
                 **ctx, "next_trade_date": ctx.get("next_trade_date", ""),
-            })
+            }, paper=paper)
             if order is None:
                 bundle.watchlist.append({
                     "stock_code": signal["stock_code"],
@@ -147,6 +167,10 @@ class DailyRunner:
                 }])
             for order in bundle.orders:
                 self.store.save_order(trade_date, order.to_dict())
+        if self.agent_orchestrator is not None:
+            bundle.agent_state = self.agent_orchestrator.run(
+                bundle, research_rows=research_rows,
+            )
         return bundle
 
 

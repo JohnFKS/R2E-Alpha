@@ -54,12 +54,68 @@ def main() -> None:
     settle.add_argument("--days", type=int, default=1)
     settle.add_argument("--store", default=".cache/astockagent/pit.duckdb")
 
+    web = sub.add_parser("web", help="启动本地可视化仪表盘")
+    web.add_argument("--port", type=int, default=8765)
+    web.add_argument("--date", default="2026-12-10")
+    web.add_argument("--codes", default="600519,000001")
+
+    html_cmd = sub.add_parser("html", help="生成单文件 HTML 日报")
+    html_cmd.add_argument("--codes", required=True)
+    html_cmd.add_argument("--date", required=True)
+    html_cmd.add_argument("--fund-period", default="2026-Q2")
+    html_cmd.add_argument("--cash", type=float, default=1000000.0)
+    html_cmd.add_argument("--output", default="report.html")
+
+    first = sub.add_parser("first-day", help="首日模拟盘条件单（禁止直接实盘录入）")
+    first.add_argument("--codes", default="600519,000001")
+    first.add_argument("--date", default="2026-12-10")
+    first.add_argument("--next-date", default="2026-12-11")
+    first.add_argument("--fund-period", default="2026-Q2")
+    first.add_argument("--cash", type=float, default=1000000.0)
+    first.add_argument("--output")
+
     args = parser.parse_args()
 
     if args.cmd == "health":
         from .datasource import AStockDataSource  # noqa: PLC0415
         result = AStockDataSource(tdx=None).health()
         print(json.dumps(result, ensure_ascii=False, indent=2, default=_default))
+        return
+
+    if args.cmd == "web":
+        from .web import serve  # noqa: PLC0415
+        serve(port=args.port, default_date=args.date, default_codes=args.codes)
+        return
+
+    if args.cmd in ("html", "first-day"):
+        from .account import AccountLedger  # noqa: PLC0415
+        from .datasource import AStockDataSource  # noqa: PLC0415
+        from .orchestrator import DailyRunner, ResearchCollector, render_bundle  # noqa: PLC0415
+        from .storage import PITStore  # noqa: PLC0415
+        from .web.html_report import save_html  # noqa: PLC0415
+        codes = [c.strip() for c in args.codes.split(",") if c.strip()]
+        source = AStockDataSource(tdx=None)
+        store = PITStore(".cache/astockagent/pit.duckdb")
+        rows = ResearchCollector(source, store).build_rows(
+            codes, as_of=args.date, fund_period=args.fund_period)
+        bundle = DailyRunner(store=store).run(
+            rows, args.date, AccountLedger(cash=args.cash),
+            ctx={"next_trade_date": args.next_date if args.cmd == "first-day" else args.date},
+            paper=args.cmd == "first-day",
+        )
+        report = render_bundle(bundle)
+        if args.cmd == "first-day":
+            report = (
+                "【首日模拟盘条件单候选】仅为系统演示，不构成投资建议，禁止直接实盘录入。\n"
+                "统计门槛（30 样本 / Wilson / 盈亏比）在模拟模式下跳过，硬风控仍然执行。\n\n"
+                + report
+            )
+        if args.output:
+            save_html(bundle, args.output)
+            Path(str(args.output) + ".txt").write_text(report, encoding="utf-8")
+            print(f"已写入 {args.output} 与 {args.output}.txt")
+        else:
+            print(report)
         return
 
     if args.cmd == "settle":

@@ -22,6 +22,7 @@ class ConditionalOrder:
     confidence: float
     evidence: list[str]
     risk_note: str
+    status: str = "pending"
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -36,14 +37,18 @@ def generate_order(
     account: dict[str, Any],
     risk: RiskResult,
     ctx: dict[str, Any] | None = None,
+    *, paper: bool = False,
 ) -> ConditionalOrder | None:
-    """执行门控：研究层 + 信号层 + 账户层 + 风控层全部通过才生成条件单。"""
+    """执行门控：研究层 + 信号层 + 账户层 + 风控层全部通过才生成实盘条件单。
+
+    paper=True 用于首日模拟盘：跳过统计门槛，但硬风控（黑名单、仓位、行业、
+    回撤、流动性）仍然一票否决，且输出明确标记为模拟候选。
+    """
     ctx = ctx or {}
     if not risk.passed:
         return None
-    if not signal.get("research_passed", False):
-        return None
-    if not signal.get("signal_stats_passed", False):
+    if not paper and (not signal.get("research_passed", False)
+                      or not signal.get("signal_stats_passed", False)):
         return None
     price = float(signal.get("price", 0.0))
     if price <= 0:
@@ -87,7 +92,9 @@ def generate_order(
         strategy_source=source,
         confidence=round(float(signal.get("confidence", 0.0)), 4),
         evidence=list(signal.get("evidence", [])),
-        risk_note="；".join(risk.warnings) or "风控硬规则通过",
+        risk_note=("首日模拟：无历史样本，禁止直接实盘录入；" if paper else "")
+                  + ("；".join(risk.warnings) or "风控硬规则通过"),
+        status="paper_candidate" if paper else "pending",
     )
 
 

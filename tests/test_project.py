@@ -350,3 +350,74 @@ def test_collector_fills_financial_and_flow_factors():
     assert row["block_quality"] is not None
     assert row["price_volume_health"] is not None
     assert row["quality_score"] > 0 and row["growth_score"] > 0
+
+
+def test_agent_orchestrator_and_evidence_whitelist():
+    from astockagent.agents import (
+        AgentOrchestrator, LLMClient, validate_citations,
+    )
+    from astockagent.orchestrator.daily import DailyBundle
+    from astockagent.signals import ConditionalOrder
+
+    bundle = DailyBundle(trade_date="2026-12-10")
+    bundle.signal_cards.append({
+        "stock_code": "600519", "strategy_id": "multi_factor",
+        "composite_score": 0.7, "confidence": 0.7, "status": "待交易评估",
+        "strategy_scores": {"multi_factor": 0.7, "buffett_value": 0.8},
+        "evidence": ["ROE=0.2"], "risk_reasons": [], "risk_flags": [],
+    })
+    bundle.orders.append(ConditionalOrder(
+        stock_code="600519", direction="buy", trigger_price=100.0,
+        limit_price=100.2, quantity=100, stop_loss=90.0, take_profit=120.0,
+        valid_date="2026-12-11", strategy_source="多因子", confidence=0.7,
+        evidence=[], risk_note="通过",
+    ))
+    bundle.risk_log.append({"stock_code": "600519", "passed": True, "reasons": []})
+    state = AgentOrchestrator(llm=LLMClient(enabled=False)).run(bundle)
+    for name in ("strategy_dispatcher", "investment_director", "risk_officer",
+                 "review_evolution", "verifier"):
+        assert name in state.outputs
+        assert set(("conclusion", "evidence", "risk", "confidence")).issubset(
+            state.outputs[name].keys())
+    assert state.outputs["verifier"]["passed"] is True
+    cleaned, removed = validate_citations("结论 [EV:600519:composite] [EV:BAD]",
+                                           state.evidence_ids)
+    assert "[EV:600519:composite]" in cleaned
+    assert removed == ["[EV:BAD]"]
+
+
+def test_paper_order_skips_statistics_but_keeps_hard_risk():
+    account = {"total_equity": 1000000, "cash": 500000, "drawdown": -0.02,
+               "positions": {}, "industry_weights": {}}
+    signal = {
+        "stock_code": "600519", "strategy_id": "multi_factor", "confidence": 0.3,
+        "signal_samples": 0, "signal_wins": 0, "payoff_ratio": 0.0,
+        "price": 100.0, "target_weight": 0.05, "avg_daily_amount": 1e8,
+        "industry": "食品饮料", "research_passed": False,
+        "signal_stats_passed": False, "risk_flags": [], "evidence": ["test"],
+    }
+    live = RiskAgent().check(signal, account)
+    paper = RiskAgent().check(signal, account, statistical_gates=False)
+    assert not live.passed and paper.passed
+    assert generate_order(signal, account, live) is None
+    order = generate_order(signal, account, paper, {"next_trade_date": "2026-12-11"},
+                           paper=True)
+    assert order is not None and order.status == "paper_candidate"
+    assert "禁止直接实盘录入" in order.risk_note
+    veto = {**signal, "is_st": True}
+    assert not RiskAgent().check(veto, account, statistical_gates=False).passed
+
+
+def test_html_report_contains_chart_and_sections():
+    from astockagent.orchestrator.daily import DailyBundle
+    from astockagent.web import render_html
+    bundle = DailyBundle(trade_date="2026-12-10")
+    bundle.signal_cards.append({
+        "stock_code": "600519", "strategy_id": "multi_factor",
+        "composite_score": 0.7, "confidence": 0.7, "status": "仅观察",
+        "strategy_scores": {"multi_factor": 0.7}, "evidence": [],
+        "risk_reasons": ["样本不足"], "risk_flags": [],
+    })
+    text = render_html(bundle)
+    for token in ("策略信号卡", "条件单候选", "观察池", "资金预警", "data:image/png;base64"):
+        assert token in text
