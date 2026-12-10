@@ -1,0 +1,117 @@
+"""项目 CLI：health / fund-holding / daily。"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+from typing import Any
+
+
+def _default(obj: Any) -> Any:
+    if hasattr(obj, "to_dict"):
+        return obj.to_dict()
+    if hasattr(obj, "empty") and hasattr(obj, "to_dict"):
+        return obj.to_dict("records")
+    return str(obj)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(prog="astockagent", description="R2E-Alpha 投研辅助系统")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    sub.add_parser("health", help="数据源自检")
+
+    fh = sub.add_parser("fund-holding", help="公募持仓 PIT 查询")
+    fh.add_argument("--period", required=True, help="如 2026-Q2")
+    fh.add_argument("--as-of", help="PIT 日期；不传则返回全部")
+    fh.add_argument("--code", help="只查单只股票")
+
+    daily = sub.add_parser("daily", help="从研究行 JSON 生成日报")
+    daily.add_argument("--input", required=True, help="研究行 JSON 数组")
+    daily.add_argument("--date", required=True)
+    daily.add_argument("--cash", type=float, default=100000.0)
+    daily.add_argument("--account-json", help="账户台账 JSON（优先于 --cash）")
+    daily.add_argument("--output", help="日报输出路径")
+
+    run = sub.add_parser("run", help="从数据源汇聚研究行并生成日报（联网）")
+    run.add_argument("--codes", required=True, help="逗号分隔的股票代码")
+    run.add_argument("--date", required=True)
+    run.add_argument("--fund-period", default="2026-Q2")
+    run.add_argument("--fund-codes", default="", help="逗号分隔的基金代码，用于逐基金持仓明细")
+    run.add_argument("--store", default=".cache/astockagent/pit.duckdb", help="PIT 仓库路径")
+    run.add_argument("--cash", type=float, default=100000.0)
+    run.add_argument("--account-json", help="账户台账 JSON（优先于 --cash）")
+    run.add_argument("--output", help="日报输出路径")
+
+    settle = sub.add_parser("settle", help="上报信号成交结果，沉淀胜率与盈亏比样本")
+    settle.add_argument("--code", required=True)
+    settle.add_argument("--strategy", required=True)
+    settle.add_argument("--date", required=True)
+    settle.add_argument("--entry", type=float, required=True)
+    settle.add_argument("--exit", type=float, required=True)
+    settle.add_argument("--days", type=int, default=1)
+    settle.add_argument("--store", default=".cache/astockagent/pit.duckdb")
+
+    args = parser.parse_args()
+
+    if args.cmd == "health":
+        from .datasource import AStockDataSource  # noqa: PLC0415
+        result = AStockDataSource(tdx=None).health()
+        print(json.dumps(result, ensure_ascii=False, indent=2, default=_default))
+        return
+
+    if args.cmd == "settle":
+        from .storage import PITStore  # noqa: PLC0415
+        store = PITStore(args.store)
+        store.save_signal_outcome(
+            args.date, args.code.zfill(6), args.strategy,
+            args.entry, args.exit, args.days,
+        )
+        print(json.dumps(store.signal_statistics(args.code.zfill(6), args.strategy),
+                         ensure_ascii=False, indent=2))
+        return
+
+    if args.cmd == "fund-holding":
+        from .datasource import AStockDataSource  # noqa: PLC0415
+        from .storage import PITStore  # noqa: PLC0415
+        source = AStockDataSource(tdx=None)
+        frame = source.fund_holding(args.period, as_of=args.as_of)
+        if args.code:
+            frame = frame[frame["stock_code"].astype(str).str.zfill(6) == args.code.zfill(6)]
+        print(frame.to_json(orient="records", force_ascii=False, indent=2))
+        store = PITStore()
+        print(f"# 已落库 {store.save_fund_holding(source.fund_holding(args.period))} 行", file=sys.stderr)
+        return
+
+    from .account import AccountLedger  # noqa: PLC0415
+    from .orchestrator import DailyRunner, ResearchCollector, render_bundle  # noqa: PLC0415
+    from .storage import PITStore  # noqa: PLC0415
+    store = PITStore(args.store)
+    if args.cmd == "run":
+        from .datasource import AStockDataSource  # noqa: PLC0415
+        source = AStockDataSource(tdx=None)
+        fund_codes = tuple(c.strip() for c in args.fund_codes.split(",") if c.strip())
+        rows = ResearchCollector(source, store).build_rows(
+            [c.strip() for c in args.codes.split(",") if c.strip()],
+            as_of=args.date, fund_period=args.fund_period, fund_codes=fund_codes,
+        )
+        ledger = (AccountLedger.from_json(args.account_json) if args.account_json
+                  else AccountLedger(cash=args.cash))
+    else:
+        rows = json.loads(Path(args.input).read_text(encoding="utf-8"))
+        ledger = (AccountLedger.from_json(args.account_json) if args.account_json
+                  else AccountLedger(cash=args.cash))
+    bundle = DailyRunner(store=store).run(rows, args.date, ledger,
+                                          ctx={"next_trade_date": args.date})
+    report = render_bundle(bundle)
+    if args.output:
+        Path(args.output).write_text(report, encoding="utf-8")
+        print(f"已写入 {args.output}")
+    else:
+        print(report)
+
+
+if __name__ == "__main__":
+    main()

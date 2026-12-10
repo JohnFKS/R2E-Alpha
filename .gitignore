@@ -1,0 +1,9 @@
+__pycache__/
+*.py[cod]
+.cache/
+.pytest_cache/
+*.egg-info/
+.venv/
+
+# vendored 上游仓库的 Git 历史与无关测试大数据不上传
+third_party/mootdxPlus/tests/

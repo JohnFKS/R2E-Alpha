@@ -1,0 +1,37 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "astockagent"
+version = "0.1.0"
+description = "R2E-Alpha：A 股多源数据、PIT 仓库、策略插件、风控与条件单投研辅助系统"
+requires-python = ">=3.9"
+dependencies = [
+  "pandas>=2.0",
+  "requests>=2.31",
+  "numpy>=1.24",
+  "akshare>=1.20",
+  "duckdb>=1.0",
+  "lxml>=4.9",
+]
+
+[project.optional-dependencies]
+upstream = [
+  "baostock>=0.8",
+  "xlrd>=2.0",
+  "openpyxl>=3.1",
+  "stockstats>=0.4",
+]
+tdx = [
+  "mootdx>=0.11",
+]
+dev = [
+  "pytest>=8",
+]
+
+[tool.setuptools.packages.find]
+include = ["astockagent*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

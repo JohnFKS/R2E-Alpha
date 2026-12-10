@@ -1,0 +1,352 @@
+"""完整项目离线测试：外接源 PIT、存储、策略、风控、条件单与编排闭环。"""
+
+from __future__ import annotations
+
+from unittest.mock import MagicMock
+
+import pandas as pd
+import pytest
+
+from astockagent.account import AccountLedger
+from astockagent.datasource.fund_holding import (
+    FundHoldingSource,
+    aggregate_announce_date,
+    period_from_date,
+    period_from_title,
+    report_period_end,
+)
+from astockagent.orchestrator import DailyRunner, render_bundle
+from astockagent.risk import RiskAgent, RiskLimits, wilson_lower_bound
+from astockagent.signals import generate_order
+from astockagent.storage import PITStore
+from astockagent.strategies import fuse, run_plugins
+
+
+def test_period_and_announce_date_helpers():
+    assert period_from_title("华夏成长2026年第3季度报告") == "2026-Q3"
+    assert period_from_title("华夏成长2026年中期报告") == "2026-Q2"
+    assert period_from_title("华夏成长2025年年度报告") == "2025-Q4"
+    assert period_from_title("分红公告") is None
+    assert report_period_end("2026-Q3") == "2026-09-30"
+    assert period_from_date("20261231") == "2026-Q4"
+    assert aggregate_announce_date("2026-Q2") == "2026-08-31"
+    assert aggregate_announce_date("2025-Q4") == "2026-03-31"
+
+
+def test_fund_holding_source_uses_real_announce_date():
+    fake_ak = MagicMock()
+    fake_ak.fund_announcement_report_em.return_value = pd.DataFrame({
+        "公告标题": ["某基金2026年第2季度报告", "某基金2026年中期报告"],
+        "公告日期": ["2026-07-21", "2026-08-28"],
+    })
+    fake_ak.stock_report_fund_hold_detail.return_value = pd.DataFrame({
+        "股票代码": ["600519"], "股票简称": ["贵州茅台"],
+        "持股数": [1000.0], "持股市值": [1500000.0],
+        "占总股本比例": [0.1], "占流通股本比例": [0.12],
+    })
+    src = FundHoldingSource(ak=fake_ak)
+    frame = src.fund_detail("000001", "2026-Q2")
+    assert frame.announce_date.iloc[0] == "2026-08-28"
+    assert frame.announce_date_source.iloc[0] == "fund_periodic_report"
+    assert frame.fund_code.iloc[0] == "000001"
+
+
+def test_fund_holding_aggregate_annotates_conservative_date():
+    fake_ak = MagicMock()
+    fake_ak.stock_report_fund_hold.return_value = pd.DataFrame({
+        "股票代码": ["600519"], "股票简称": ["贵州茅台"],
+        "持有基金家数": [1697], "持股总数": [45030370],
+        "持股市值": [5.3e10], "持股变化": ["减仓"],
+        "持股变动数值": [-20784953], "持股变动比例": [-31.58],
+    })
+    src = FundHoldingSource(ak=fake_ak)
+    frame = src.aggregate("2026-Q2")
+    assert frame.announce_date.iloc[0] == "2026-08-31"
+    assert frame.announce_date_source.iloc[0] == "statutory_deadline_conservative"
+    assert frame.stock_code.iloc[0] == "600519"
+
+
+def test_pit_store_rejects_report_period_as_announce_date(tmp_path):
+    store = PITStore(tmp_path / "pit.duckdb")
+    frame = pd.DataFrame({
+        "report_period": ["2026-Q2"], "fund_code": ["__AGG__"], "stock_code": ["600519"],
+        "announce_date": ["2026-06-30"], "announce_date_source": ["statutory_deadline_conservative"],
+        "source": ["test"],
+    })
+    with pytest.raises(ValueError, match="报告期充当公告日"):
+        store.save_fund_holding(frame)
+    frame.loc[0, "announce_date"] = "2026-08-31"
+    assert store.save_fund_holding(frame) == 1
+    assert store.fund_holding_as_of("2026-07-01").empty
+    assert len(store.fund_holding_as_of("2026-09-01")) == 1
+    store.close()
+
+
+def test_strategy_outputs_are_unified_and_flow_never_trades():
+    row = {
+        "stock_code": "600519", "roe": 0.18, "fcf_yield": 0.08, "pe_pct": 0.2,
+        "pb_pct": 0.3, "dividend_yield": 0.03, "pledge_ratio": 0.01,
+        "revenue_growth": 0.35, "profit_growth": 0.4, "gross_margin_trend": 0.02,
+        "peg": 0.8, "expectation_upgrade": 0.1, "fund_holding_change": 0.12,
+        "quality_score": 0.85, "valuation_score": 0.8, "growth_score": 0.82,
+        "fund_flow_score": 0.75, "technical_score": 0.8,
+        "fund_holding_signal": 0.8, "north_signal": 0.7, "dragon_signal": 0.6,
+        "block_quality": 0.7, "price_volume_health": 0.8,
+    }
+    outputs = run_plugins(row)
+    assert {o.strategy_id for o in outputs} == {
+        "buffett_value", "growth_momentum", "institutional_flow", "multi_factor"
+    }
+    flow = next(o for o in outputs if o.strategy_id == "institutional_flow")
+    assert flow.execution_mode == "signal_only"
+    assert 0 <= flow.raw_score <= 1 and 0 <= flow.confidence <= 1
+    fused = fuse(outputs)
+    assert fused["confidence"] > 0.5
+    assert fused["risk_flags"] == []
+
+
+def test_flow_penalties_and_distribution_veto():
+    base = {"fund_holding_signal": 0.8, "north_signal": 0.8, "dragon_signal": 0.8,
+            "block_quality": 0.8, "price_volume_health": 0.8}
+    outputs = run_plugins(base)
+    clean = next(o for o in outputs if o.strategy_id == "institutional_flow")
+    penalized_row = {**base, "high_volume_spike": True, "single_day_pulse": True}
+    penalized = next(o for o in run_plugins(penalized_row)
+                     if o.strategy_id == "institutional_flow")
+    assert penalized.raw_score < clean.raw_score
+    distribution = next(o for o in run_plugins({**base, "distribution_signature": True})
+                        if o.strategy_id == "institutional_flow")
+    assert distribution.risk_flags and distribution.precondition_passed is False
+    assert any("出货" in f for f in distribution.risk_flags)
+
+
+def test_risk_agent_vetoes_hard_rules():
+    agent = RiskAgent()
+    account = {"total_equity": 1000000, "cash": 500000, "drawdown": -0.02,
+               "positions": {}, "industry_weights": {}}
+    signal = {"stock_code": "600519", "strategy_id": "multi_factor", "confidence": 0.8,
+              "signal_samples": 30, "signal_wins": 21, "payoff_ratio": 1.6,
+              "target_weight": 0.05, "avg_daily_amount": 1e8, "industry": "食品饮料"}
+    assert agent.check(signal, account).passed
+    assert not agent.check({**signal, "risk_flags": ["ST"]}, account).passed
+    assert not agent.check({**signal, "signal_samples": 10}, account).passed
+    assert not agent.check(signal, {**account, "drawdown": -0.13}).passed
+    assert wilson_lower_bound(0, 0) == 0.0
+
+
+def test_ledger_fill_and_snapshot():
+    ledger = AccountLedger(cash=200000.0)
+    ledger.report_fill("600519", "buy", 100, 1500.0, "2026-12-10", "食品饮料")
+    snapshot = ledger.snapshot({"600519": 1600.0})
+    assert snapshot["market_value"] == 160000.0
+    assert snapshot["total_equity"] == 210000.0  # 50000 现金 + 160000 市值
+    assert ledger.cash == 50000.0
+    ledger.report_fill("600519", "sell", 100, 1600.0, "2026-12-11")
+    assert ledger.cash == 210000.0
+    with pytest.raises(ValueError):
+        ledger.report_fill("600519", "sell", 100, 1600.0, "2026-12-12")
+
+
+def test_daily_runner_end_to_end_and_report():
+    good = {
+        "stock_code": "600519", "name": "贵州茅台", "price": 100.0, "industry": "食品饮料",
+        "avg_daily_amount": 5e9, "signal_samples": 30, "signal_wins": 21, "payoff_ratio": 1.6,
+        "target_weight": 0.05, "roe": 0.18, "fcf_yield": 0.08, "pe_pct": 0.2,
+        "pb_pct": 0.3, "dividend_yield": 0.03, "pledge_ratio": 0.01,
+        "revenue_growth": 0.35, "profit_growth": 0.4, "gross_margin_trend": 0.02,
+        "peg": 0.8, "expectation_upgrade": 0.1, "fund_holding_change": 0.12,
+        "quality_score": 0.85, "valuation_score": 0.8, "growth_score": 0.82,
+        "fund_flow_score": 0.75, "technical_score": 0.8,
+        "fund_holding_signal": 0.8, "north_signal": 0.7, "dragon_signal": 0.6,
+        "block_quality": 0.7, "price_volume_health": 0.8,
+    }
+    bad = {**good, "stock_code": "000001", "name": "样本", "is_st": True, "price": 10.0}
+    ledger = AccountLedger(cash=500000.0)
+    bundle = DailyRunner().run([good, bad], "2026-12-10", ledger,
+                               ctx={"next_trade_date": "2026-12-11"})
+    assert len(bundle.signal_cards) == 2
+    assert len(bundle.orders) == 1
+    assert bundle.orders[0].stock_code == "600519"
+    assert bundle.orders[0].valid_date == "2026-12-11"
+    assert any(item["stock_code"] == "000001" for item in bundle.watchlist)
+    text = render_bundle(bundle)
+    for title in ("策略信号卡", "观察池", "条件单", "资金风险预警"):
+        assert title in text
+
+
+def test_strategy_output_has_full_unified_metadata():
+    outputs = run_plugins({"stock_code": "600519"})
+    data = outputs[0].to_dict()
+    for key in ("precondition", "filter_blacklist", "data_dependencies",
+                "known_bias_and_limit", "risk_constraint", "execution_mode"):
+        assert key in data
+    flow = next(o for o in outputs if o.strategy_id == "institutional_flow")
+    assert flow.to_dict()["risk_constraint"]["max_position_weight"] == 0.0
+
+
+def test_backtest_evaluator_metrics():
+    from astockagent.backtest import evaluate_signals
+    records = [
+        {"score": 0.8, "ret": 0.03, "flow_enhanced": True, "held_days": 6}
+        if i % 2 == 0 else
+        {"score": 0.3, "ret": -0.01, "flow_enhanced": False, "held_days": 12}
+        for i in range(40)
+    ]
+    result = evaluate_signals(records)
+    assert result["samples"] == 40
+    assert result["win_rate"] == 0.5
+    assert result["sample_sufficient"] is True
+    assert result["rank_ic"] > 0
+    assert "flow_enhanced_comparison" in result and "signal_decay" in result
+    assert evaluate_signals([])["samples"] == 0
+
+
+def test_llm_prompt_forbids_fabrication():
+    from astockagent.prompts import LLM_FORBIDDEN, LLM_SYSTEM_PROMPT, build_prompt
+    assert "禁止自行编造" in LLM_SYSTEM_PROMPT
+    assert any("编造" in item for item in LLM_FORBIDDEN)
+    assert "自定义规则" in build_prompt("自定义规则")
+
+
+def test_research_collector_keeps_missing_evidence_empty():
+    from astockagent.orchestrator import ResearchCollector
+    source = MagicMock()
+    source.full_valuation.return_value = {}
+    source.financial_statements.return_value = []
+    source.announcements.return_value = []
+    source.dividends.return_value = []
+    source.skill.equity_pledge.return_value = pd.DataFrame()
+    source.consensus_forecast.return_value = pd.DataFrame()
+    source.fund_flow_120d.return_value = []
+    source.dragon_tiger.return_value = {}
+    source.block_trades.return_value = []
+    source.daily_bars.return_value = pd.DataFrame()
+    source.realtime_quote.return_value = {
+        "600519": {"name": "贵州茅台", "price": 100.0, "amount_wan": 50000.0,
+                   "is_stale": False}
+    }
+    source.digits.return_value = "600519"
+    source.valuation_history.return_value = pd.DataFrame({
+        "date": ["2026-12-09"], "peTTM": [20.0],
+    })
+    source.valuation_percentiles.return_value = pd.DataFrame({
+        "peTTM_pct": [0.2], "pbMRQ_pct": [0.3], "isST": ["0"],
+    })
+    source.fund_holding.return_value = pd.DataFrame({
+        "stock_code": ["600519"], "change_pct": [-10.0],
+    })
+    row = ResearchCollector(source).build_row(
+        "600519", as_of="2026-12-10", fund_period="2026-Q2")
+    assert row["price"] == 100.0
+    assert row["pe_pct"] == 0.2
+    assert row["valuation_score"] == 0.8
+    assert row["fund_holding_signal"] == 0.45
+    for key in ("roe", "fcf_yield", "revenue_growth", "north_signal"):
+        assert row[key] is None
+    assert row["signal_samples"] == 0
+
+
+def test_financial_announce_date_mapping():
+    from astockagent.datasource import annotate_statements, build_announce_map, filter_as_of
+    announcements = [
+        {"title": "贵州茅台2026年第三季度报告", "date": "2026-10-30"},
+        {"title": "贵州茅台2026年半年度报告", "date": "2026-08-14"},
+        {"title": "贵州茅台2026年半年度报告摘要", "date": "2026-08-14"},
+    ]
+    mapping = build_announce_map(announcements)
+    assert mapping["2026-09-30"] == "2026-10-30"
+    rows = annotate_statements([
+        {"报告期": "2026-09-30", "净利润": 100},
+        {"报告期": "2026-06-30", "净利润": 80},
+    ], mapping)
+    assert rows[0]["announce_date_source"] == "cninfo_periodic_report"
+    assert filter_as_of(rows, "2026-09-01") == [rows[1]]
+
+
+def test_store_consensus_history_and_signal_stats(tmp_path):
+    store = PITStore(tmp_path / "extra.duckdb")
+    store.save_consensus("2026-12-09", "600519", analyst_count=10, eps_mean=60.0, eps_next=65.0)
+    store.save_consensus("2026-12-10", "600519", analyst_count=12, eps_mean=66.0, eps_next=70.0)
+    history = store.consensus_as_of("600519", "2026-12-10")
+    assert len(history) == 2
+    assert store.signal_statistics("600519")["samples"] == 0
+    for i in range(10):
+        store.save_signal_outcome(f"2026-12-{i+1:02d}", "600519", "multi_factor",
+                                  100.0, 103.0 if i < 6 else 98.0, 5)
+    stats = store.signal_statistics("600519", "multi_factor")
+    assert stats["samples"] == 10 and stats["wins"] == 6
+    assert stats["payoff_ratio"] > 0
+    store.close()
+
+
+def test_collector_fills_financial_and_flow_factors():
+    from astockagent.orchestrator import ResearchCollector
+    source = MagicMock()
+    source.digits.side_effect = lambda c: c
+    source.realtime_quote.return_value = {
+        "600519": {"name": "贵州茅台", "price": 1500.0, "amount_wan": 500000.0,
+                   "is_stale": False}
+    }
+    source.announcements.return_value = [
+        {"title": "贵州茅台2026年第三季度报告", "date": "2026-10-30"},
+        {"title": "贵州茅台2026年半年度报告", "date": "2026-08-14"},
+    ]
+    source.financial_statements.side_effect = lambda code, kind, num: (
+        [{"报告期": "2026-09-30", "营业总收入_同比": 0.15,
+          "归属于母公司所有者的净利润_同比": 0.20, "营业收入": 1000.0,
+          "营业成本": 500.0, "经营活动产生的现金流量净额": 200.0,
+          "购建固定资产、无形资产和其他长期资产所支付的现金": 20.0},
+         {"报告期": "2026-06-30", "营业总收入_同比": 0.10,
+          "归属于母公司所有者的净利润_同比": 0.12, "营业收入": 800.0,
+          "营业成本": 400.0}]
+        if kind == "lrb" else
+        [{"报告期": "2026-09-30", "经营活动产生的现金流量净额": 200.0,
+          "购建固定资产、无形资产和其他长期资产所支付的现金": 20.0}]
+    )
+    source.full_valuation.return_value = {
+        "mcap_yi": 10000.0, "pe_ttm": 25.0, "pb": 5.0, "peg": 1.2,
+    }
+    source.dividends.return_value = [{"date": "2026-06-26", "bonus_rmb": 300.0}]
+    source.skill.equity_pledge.return_value = pd.DataFrame({
+        "code": ["600519"], "date": ["2026-12-04"], "pledge_ratio_pct": [2.0],
+    })
+    source.consensus_forecast.return_value = pd.DataFrame({
+        "年度": [2026, 2027], "预测机构数": [30, 28], "均值": [60.0, 66.0],
+        "最大值": [70.0, 75.0], "行业平均数": [5.0, 5.5],
+    })
+    source.valuation_history.return_value = pd.DataFrame()
+    source.valuation_percentiles.return_value = pd.DataFrame({
+        "peTTM_pct": [0.2], "pbMRQ_pct": [0.3], "isST": ["0"],
+    })
+    source.fund_holding.return_value = pd.DataFrame({
+        "stock_code": ["600519"], "change_pct": [10.0],
+    })
+    source.fund_holding_detail.return_value = pd.DataFrame()
+    source.fund_flow_120d.return_value = [
+        {"main_net": 1e6 if i % 2 == 0 else -1e6} for i in range(120)
+    ]
+    source.dragon_tiger.return_value = {"institution": {
+        "buy_amt": 100.0, "sell_amt": 50.0, "net_amt": 50.0,
+    }}
+    source.block_trades.return_value = [{"premium_pct": -2.0}]
+    bars = pd.DataFrame({
+        "close": [100 + i for i in range(80)],
+        "volume": [1000 + i for i in range(80)],
+    })
+    source.daily_bars.return_value = bars
+
+    row = ResearchCollector(source).build_row(
+        "600519", as_of="2026-12-10", fund_period="2026-Q2")
+    assert abs(row["roe"] - 0.2) < 1e-6                 # PB/PE = 5/25
+    assert row["fcf_yield"] > 0                          # (200-20)*4/3 / 1e12
+    assert row["revenue_growth"] == 0.15
+    assert row["profit_growth"] == 0.20
+    assert row["gross_margin_trend"] == 0.0
+    assert row["peg"] == 1.2
+    assert row["pledge_ratio"] == 0.02
+    assert row["dividend_yield"] > 0
+    assert row["fund_flow_score"] == 0.5
+    assert row["dragon_signal"] is not None
+    assert row["block_quality"] is not None
+    assert row["price_volume_health"] is not None
+    assert row["quality_score"] > 0 and row["growth_score"] > 0
