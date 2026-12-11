@@ -29,17 +29,21 @@ def run_plugins(row: dict[str, Any], ctx: dict[str, Any] | None = None) -> list[
     return [plugin.score(row, ctx) for plugin in PLUGINS]
 
 
-def fuse(outputs: list[StrategyOutput]) -> dict[str, Any]:
-    """融合为综合研究得分与置信分；资金信号权重最低。"""
+def fuse(outputs: list[StrategyOutput], weights: dict[str, float] | None = None) -> dict[str, Any]:
+    """融合为综合研究得分与置信分；资金信号权重最低。
+
+    weights 可由配置层覆盖；传入的权重仍受「资金不高于主策略」约束校验。
+    """
     by_id = {item.strategy_id: item for item in outputs}
+    fusion_weights = weights or _FUSION_WEIGHTS
     composite = sum(
-        weight * by_id[key].raw_score for key, weight in _FUSION_WEIGHTS.items() if key in by_id
+        weight * by_id[key].raw_score for key, weight in fusion_weights.items() if key in by_id
     )
-    weight_sum = sum(weight for key, weight in _FUSION_WEIGHTS.items() if key in by_id)
+    weight_sum = sum(weight for key, weight in fusion_weights.items() if key in by_id)
     if weight_sum:
         composite /= weight_sum
     confidence = sum(
-        weight * by_id[key].confidence for key, weight in _FUSION_WEIGHTS.items() if key in by_id
+        weight * by_id[key].confidence for key, weight in fusion_weights.items() if key in by_id
     )
     if weight_sum:
         confidence /= weight_sum

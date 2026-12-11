@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "astockagent"
-version = "0.3.0"
+version = "0.4.0"
 description = "R2E-Alpha：A 股多源数据、PIT 仓库、策略插件、风控与条件单投研辅助系统"
 requires-python = ">=3.9"
 dependencies = [

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from .base import StrategyOutput, StrategyPlugin, clamp, number
+from .base import StrategyOutput, StrategyPlugin, clamp, number, strategy_weights
 
 
 def _completeness(row: dict[str, Any], keys: tuple[str, ...]) -> float:
@@ -55,7 +55,13 @@ class BuffettValueStrategy(StrategyPlugin):
         pledge = number(row, "pledge_ratio")
         governance = 1.0 if pledge is None else clamp(1 - pledge)
 
-        raw = 0.30 * roe + 0.25 * fcf + 0.25 * safety + 0.10 * dividend + 0.10 * governance
+        weights = strategy_weights(ctx, self.strategy_id, {
+            "roe": 0.30, "fcf": 0.25, "safety": 0.25,
+            "dividend": 0.10, "governance": 0.10,
+        })
+        raw = (weights["roe"] * roe + weights["fcf"] * fcf
+               + weights["safety"] * safety + weights["dividend"] * dividend
+               + weights["governance"] * governance)
         complete = _completeness(row, self.KEYS)
         if row.get("audit_clean") is False:
             flags.append("财报非标")
@@ -104,8 +110,14 @@ class GrowthMomentumStrategy(StrategyPlugin):
         expectation = _graded(number(row, "expectation_upgrade"), (0.0, 0.05, 0.20))
         fund_change = _graded(number(row, "fund_holding_change"), (-0.05, 0.0, 0.15))
 
-        raw = (0.25 * revenue + 0.25 * profit + 0.15 * margin + 0.15 * peg_score
-               + 0.10 * expectation + 0.10 * fund_change)
+        weights = strategy_weights(ctx, self.strategy_id, {
+            "revenue": 0.25, "profit": 0.25, "margin": 0.15,
+            "peg": 0.15, "expectation": 0.10, "fund_change": 0.10,
+        })
+        raw = (weights["revenue"] * revenue + weights["profit"] * profit
+               + weights["margin"] * margin + weights["peg"] * peg_score
+               + weights["expectation"] * expectation
+               + weights["fund_change"] * fund_change)
         if number(row, "pe_pct", 0) and number(row, "pe_pct", 0) > 0.95:
             raw *= 0.7
             flags.append("估值极端高位")
@@ -133,12 +145,16 @@ class InstitutionalFlowStrategy(StrategyPlugin):
 
     def score(self, row: dict[str, Any], ctx: dict[str, Any] | None = None) -> StrategyOutput:
         evidence: list[str] = []
+        weights = strategy_weights(ctx, self.strategy_id, {
+            "long_term": 0.25, "north": 0.20, "dragon": 0.15,
+            "block": 0.20, "price_volume": 0.20,
+        })
         parts = {
-            "长线机构持仓变化": (0.25, number(row, "fund_holding_signal")),
-            "北向/龙虎榜机构": (0.20, number(row, "north_signal")),
-            "龙虎榜机构席位": (0.15, number(row, "dragon_signal")),
-            "大宗交易质量": (0.20, number(row, "block_quality")),
-            "量价结构健康": (0.20, number(row, "price_volume_health")),
+            "长线机构持仓变化": (weights["long_term"], number(row, "fund_holding_signal")),
+            "北向/龙虎榜机构": (weights["north"], number(row, "north_signal")),
+            "龙虎榜机构席位": (weights["dragon"], number(row, "dragon_signal")),
+            "大宗交易质量": (weights["block"], number(row, "block_quality")),
+            "量价结构健康": (weights["price_volume"], number(row, "price_volume_health")),
         }
         score = 0.0
         for label, (weight, value) in parts.items():
@@ -199,7 +215,8 @@ class MultiFactorStrategy(StrategyPlugin):
     def score(self, row: dict[str, Any], ctx: dict[str, Any] | None = None) -> StrategyOutput:
         evidence: list[str] = []
         total = 0.0
-        for key, weight in self.WEIGHTS.items():
+        weights = strategy_weights(ctx, self.strategy_id, self.WEIGHTS)
+        for key, weight in weights.items():
             value = number(row, key)
             if value is None:
                 evidence.append(f"证据不足：缺少{key}")

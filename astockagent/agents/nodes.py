@@ -19,11 +19,17 @@ class StrategyDispatcher:
 
     name = "strategy_dispatcher"
 
-    def __init__(self, llm: LLMClient):
+    def __init__(self, llm: LLMClient, config: dict[str, Any] | None = None):
         self.llm = llm
+        self.config = config or {}
 
     def __call__(self, state: AgentState) -> dict[str, Any]:
-        caps = {"buffett_value": 0.10, "multi_factor": 0.08, "growth_momentum": 0.06}
+        risk = self.config.get("risk", {})
+        caps = {
+            "buffett_value": float(risk.get("buffett_cap", 0.10)),
+            "growth_momentum": float(risk.get("growth_cap", 0.06)),
+            "multi_factor": min(float(risk.get("max_position_weight", 0.20)), 0.08),
+        }
         allocations = []
         for card in state.signal_cards:
             strategy = card.get("strategy_id", "multi_factor")

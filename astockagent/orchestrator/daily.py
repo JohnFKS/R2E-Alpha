@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from ..account.ledger import AccountLedger
+from ..config import config_to_risk_limits
 from ..datasource.source import AStockDataSource
 from ..risk.agent import RiskAgent, RiskResult, wilson_lower_bound
 from ..signals.order import ConditionalOrder, generate_order
@@ -27,15 +28,16 @@ class DailyBundle:
 class DailyRunner:
     def __init__(self, source: AStockDataSource | None = None,
                  risk: RiskAgent | None = None, store: PITStore | None = None,
-                 *, agents_enabled: bool = True):
+                 *, agents_enabled: bool = True, config: dict[str, Any] | None = None):
         self.source = source
-        self.risk = risk or RiskAgent()
+        self.config = config
+        self.risk = risk or RiskAgent(limits=config_to_risk_limits(config) if config else None)
         self.store = store
         self.agents_enabled = agents_enabled
         self.agent_orchestrator = None
         if agents_enabled:
             from ..agents.orchestrator import AgentOrchestrator  # noqa: PLC0415
-            self.agent_orchestrator = AgentOrchestrator(store=store)
+            self.agent_orchestrator = AgentOrchestrator(store=store, config=config)
 
     def _primary_strategy(self, fused: dict[str, Any], row: dict[str, Any]) -> str:
         preferred = str(row.get("strategy_id", ""))
@@ -86,9 +88,12 @@ class DailyRunner:
         bundle = DailyBundle(trade_date=trade_date)
         new_orders = 0
 
+        plugin_ctx: dict[str, Any] = {"trade_date": trade_date}
+        if self.config:
+            plugin_ctx["config"] = self.config
         for row in research_rows:
-            outputs = run_plugins(row, {"trade_date": trade_date})
-            fused = fuse(outputs)
+            outputs = run_plugins(row, plugin_ctx)
+            fused = fuse(outputs, weights=self.config.get("fusion") if self.config else None)
             strategy = self._primary_strategy(fused, row)
             signal = self._signal(row, fused, strategy)
             if paper:

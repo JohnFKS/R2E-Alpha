@@ -17,6 +17,18 @@ def _default(obj: Any) -> Any:
     return str(obj)
 
 
+def _cli_config(args: argparse.Namespace) -> dict | None:
+    if not getattr(args, "config", None):
+        return None
+    from .config import load_config, validate_config  # noqa: PLC0415
+    result = validate_config(load_config(args.config))
+    if not result["ok"]:
+        raise ValueError("配置校验失败：" + "；".join(
+            f"{item['path']} {item['message']}"
+            for item in result["issues"] if item["level"] == "error"))
+    return result["normalized"]
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(prog="astockagent", description="R2E-Alpha 投研辅助系统")
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -33,6 +45,7 @@ def main() -> None:
     daily.add_argument("--date", required=True)
     daily.add_argument("--cash", type=float, default=100000.0)
     daily.add_argument("--account-json", help="账户台账 JSON（优先于 --cash）")
+    daily.add_argument("--config", help="配置 JSON 路径（风控/权重/运行参数）")
     daily.add_argument("--output", help="日报输出路径")
 
     run = sub.add_parser("run", help="从数据源汇聚研究行并生成日报（联网）")
@@ -43,6 +56,7 @@ def main() -> None:
     run.add_argument("--store", default=".cache/astockagent/pit.duckdb", help="PIT 仓库路径")
     run.add_argument("--cash", type=float, default=100000.0)
     run.add_argument("--account-json", help="账户台账 JSON（优先于 --cash）")
+    run.add_argument("--config", help="配置 JSON 路径（风控/权重/运行参数）")
     run.add_argument("--output", help="日报输出路径")
 
     settle = sub.add_parser("settle", help="上报信号成交结果，沉淀胜率与盈亏比样本")
@@ -60,6 +74,7 @@ def main() -> None:
     web.add_argument("--codes", default="600519,000001")
     web.add_argument("--account-json", help="账户台账 JSON，仪表盘读取真实持仓并支持成交上报")
     web.add_argument("--store", default=".cache/astockagent/pit.duckdb")
+    web.add_argument("--config", help="配置 JSON 路径；前端配置中心会读写该文件")
 
     html_cmd = sub.add_parser("html", help="生成单文件 HTML 日报")
     html_cmd.add_argument("--codes", required=True)
@@ -67,6 +82,7 @@ def main() -> None:
     html_cmd.add_argument("--fund-period", default="2026-Q2")
     html_cmd.add_argument("--cash", type=float, default=1000000.0)
     html_cmd.add_argument("--account-json", help="账户台账 JSON（优先于 --cash）")
+    html_cmd.add_argument("--config", help="配置 JSON 路径")
     html_cmd.add_argument("--output", default="report.html")
 
     first = sub.add_parser("first-day", help="首日模拟盘条件单（禁止直接实盘录入）")
@@ -76,6 +92,7 @@ def main() -> None:
     first.add_argument("--fund-period", default="2026-Q2")
     first.add_argument("--cash", type=float, default=1000000.0)
     first.add_argument("--account-json", help="账户台账 JSON（优先于 --cash）")
+    first.add_argument("--config", help="配置 JSON 路径")
     first.add_argument("--output")
 
     account = sub.add_parser("account", help="账户台账：初始化、查看、上报成交")
@@ -97,6 +114,16 @@ def main() -> None:
     account_fill.add_argument("--industry", default="未知")
     account_fill.add_argument("--order-date", help="对应条件单生成日；不传则自动匹配最近待成交单")
     account_fill.add_argument("--store", default=".cache/astockagent/pit.duckdb")
+
+    config_cmd = sub.add_parser("config", help="查看、校验或保存全局配置（与 Web 配置中心共用）")
+    config_actions = config_cmd.add_subparsers(dest="config_cmd", required=True)
+    for name in ("show", "validate"):
+        item = config_actions.add_parser(name, help="查看配置" if name == "show" else "校验配置")
+        item.add_argument("--config", help="配置 JSON 路径")
+    preset_cmd = config_actions.add_parser("preset", help="应用预设模板并保存")
+    preset_cmd.add_argument("--name", required=True,
+                            choices=["conservative", "balanced", "aggressive"])
+    preset_cmd.add_argument("--config", help="配置 JSON 路径")
 
     cold = sub.add_parser("cold-start", help="生成 PIT 回测冷启动样本（非真实成交）")
     cold.add_argument("--codes", required=True)
@@ -159,6 +186,24 @@ def main() -> None:
         print(json.dumps(summary, ensure_ascii=False, indent=2))
         return
 
+    if args.cmd == "config":
+        from .config import (  # noqa: PLC0415
+            apply_preset, load_config, save_config, validate_config,
+        )
+        config = load_config(getattr(args, "config", None))
+        if args.config_cmd == "preset":
+            config = apply_preset(args.name, config)
+        result = validate_config(config)
+        if args.config_cmd == "preset" and result["ok"]:
+            path = save_config(result["normalized"], getattr(args, "config", None))
+            print(f"已应用模板 {args.name} 并写入 {path}", file=sys.stderr)
+        if args.config_cmd == "validate":
+            print(json.dumps({"ok": result["ok"], "issues": result["issues"]},
+                             ensure_ascii=False, indent=2))
+        else:
+            print(json.dumps(result["normalized"], ensure_ascii=False, indent=2))
+        return
+
     if args.cmd == "account":
         from .account import AccountLedger, record_fill  # noqa: PLC0415
         from .storage import PITStore  # noqa: PLC0415
@@ -203,10 +248,16 @@ def main() -> None:
     if args.cmd == "web":
         from .web import serve  # noqa: PLC0415
         serve(port=args.port, default_date=args.date, default_codes=args.codes,
-              account_json=args.account_json, store_path=args.store)
+              account_json=args.account_json, store_path=args.store,
+              config_path=args.config)
         return
 
     if args.cmd in ("html", "first-day"):
+        try:
+            config = _cli_config(args)
+        except ValueError as exc:
+            print(exc, file=sys.stderr)
+            return
         from .account import AccountLedger  # noqa: PLC0415
         from .datasource import AStockDataSource  # noqa: PLC0415
         from .orchestrator import DailyRunner, ResearchCollector, render_bundle  # noqa: PLC0415
@@ -219,7 +270,7 @@ def main() -> None:
             codes, as_of=args.date, fund_period=args.fund_period)
         ledger = (AccountLedger.from_json(args.account_json) if args.account_json
                   else AccountLedger(cash=args.cash))
-        bundle = DailyRunner(store=store).run(
+        bundle = DailyRunner(store=store, config=config).run(
             rows, args.date, ledger,
             ctx={"next_trade_date": args.next_date if args.cmd == "first-day" else args.date},
             paper=args.cmd == "first-day",
@@ -263,6 +314,11 @@ def main() -> None:
         print(f"# 已落库 {store.save_fund_holding(source.fund_holding(args.period))} 行", file=sys.stderr)
         return
 
+    try:
+        config = _cli_config(args)
+    except ValueError as exc:
+        print(exc, file=sys.stderr)
+        return
     from .account import AccountLedger  # noqa: PLC0415
     from .orchestrator import DailyRunner, ResearchCollector, render_bundle  # noqa: PLC0415
     from .storage import PITStore  # noqa: PLC0415
@@ -281,8 +337,8 @@ def main() -> None:
         rows = json.loads(Path(args.input).read_text(encoding="utf-8"))
         ledger = (AccountLedger.from_json(args.account_json) if args.account_json
                   else AccountLedger(cash=args.cash))
-    bundle = DailyRunner(store=store).run(rows, args.date, ledger,
-                                          ctx={"next_trade_date": args.date})
+    bundle = DailyRunner(store=store, config=config).run(
+        rows, args.date, ledger, ctx={"next_trade_date": args.date})
     report = render_bundle(bundle)
     if args.output:
         Path(args.output).write_text(report, encoding="utf-8")

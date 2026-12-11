@@ -68,7 +68,30 @@ python -m astockagent web --account-json .cache/astockagent/account.json --port 
 - 策略信号卡与四策略评分对比图（原生 Canvas，无 CDN）；
 - 条件单候选、条件单台账状态（pending / filled / canceled）；
 - 账户快照、持仓明细与页面内成交上报；
-- 观察池、资金预警、Agent 结论、样本进度、新手引导与近 30 日复盘。
+- 观察池、资金预警、Agent 结论、样本进度、新手引导与近 30 日复盘；
+- 顶部「配置中心」按钮进入可视化配置页，修改后即时作用于评分与风控。
+
+### 配置中心（智能化配置）
+
+打开 `http://127.0.0.1:8765/config`，按后端 schema 动态渲染四类配置：
+
+1. **全局风控**：单票/行业仓位、策略仓位上限、回撤警戒/熔断、样本数、Wilson、盈亏比、流动性、最低置信分；
+2. **四策略融合权重**：可一键切换「稳健防守 / 均衡默认 / 成长进取」模板；
+3. **策略内部因子权重**：价值、成长、资金验证、多因子的分项权重；
+4. **运行参数与 LLM**：默认标的池、交易日、资金、报告期、模型名与接口地址。
+
+页面会实时校验并给出提示：权重合计是否接近 1、资金权重是否越界、熔断线是否低于警戒线、样本门槛是否过松等。违反核心原则（资金权重高于主策略或超过 0.20）的配置会被拒绝保存。**API Key 不写入配置文件**，仅从环境变量 `OPENAI_API_KEY` 读取。
+
+配置文件默认位于 `.cache/astockagent/config.json`，也可通过 `--config` 指定：
+
+```bash
+python -m astockagent config show                 # 查看当前配置
+python -m astockagent config validate             # 规则校验
+python -m astockagent config preset --name balanced --config my.json
+python -m astockagent run --codes 600519 --date 2026-12-11 --config my.json
+```
+
+所有命令行入口（运行日报、HTML 报告、首日模拟、Web 控制台）共享同一份配置。
 
 ### 每日闭环
 
@@ -102,6 +125,7 @@ python -m astockagent settle --code 600519 --strategy multi_factor \
 | `run --codes ... --date ...` | 汇聚真实数据源并生成日报（联网） |
 | `html` / `first-day` | 单文件 HTML 日报 / 首日模拟条件单 |
 | `account init/show/fill` | 台账初始化、快照查看、成交上报 |
+| `config show/validate/preset` | 配置查看、规则校验、模板应用 |
 | `settle` | 上报信号盈亏结果，累计样本 |
 | `cold-start` | 生成带成本的 PIT 回测冷启动样本 |
 | `review` | 最近 30 个交易日复盘（无需真实成交） |
@@ -179,7 +203,7 @@ astockagent/
   storage/      DuckDB 表结构与 PIT 仓库
   strategies/   四大策略插件与融合
   web/          仪表盘、HTML 日报、复盘报告
-tests/          39 项离线测试（全 mock，不联网）
+tests/          42 项离线测试（全 mock，不联网）
 third_party/    a-stock-data（数据端点）、mootdxPlus（通达信协议）
 ```
 

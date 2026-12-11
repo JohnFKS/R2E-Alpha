@@ -19,9 +19,11 @@ from .state import AgentState
 
 
 class AgentOrchestrator:
-    def __init__(self, *, llm: LLMClient | None = None, store: PITStore | None = None):
+    def __init__(self, *, llm: LLMClient | None = None, store: PITStore | None = None,
+                 config: dict[str, Any] | None = None):
         self.llm = llm or LLMClient()
         self.store = store
+        self.config = config
 
     def run(self, bundle: DailyBundle, *, signal_stats: dict[str, Any] | None = None,
             research_rows: list[dict[str, Any]] | None = None) -> AgentState:
@@ -43,7 +45,7 @@ class AgentOrchestrator:
         register_from_cards(state)
 
         nodes = [
-            StrategyDispatcher(self.llm),
+            StrategyDispatcher(self.llm, config=self.config),
             InvestmentDirector(self.llm),
             RiskOfficer(self.llm),
             ReviewEvolution(self.llm),

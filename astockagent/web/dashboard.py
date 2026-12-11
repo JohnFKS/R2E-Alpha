@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import html
 import json
 import threading
@@ -11,9 +12,15 @@ from typing import Any
 from urllib.parse import parse_qs, urlparse
 
 from ..account import AccountLedger, record_fill
+from ..config import (
+    CONFIG_SCHEMA, DEFAULT_CONFIG_PATH, PRESET_LABELS, apply_preset,
+    default_config, llm_key_configured, load_config, save_config,
+    set_value, validate_config,
+)
 from ..datasource import AStockDataSource
 from ..orchestrator import DailyRunner, ResearchCollector
 from ..storage import PITStore
+from .config_page import CONFIG_PAGE
 from .html_report import render_html
 
 SHELL = """<!DOCTYPE html>
@@ -23,6 +30,7 @@ body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;margin:1
 header{display:flex;gap:.6rem;align-items:center;flex-wrap:wrap}
 input,button,select{padding:.45rem .7rem;border:1px solid #d1d5db;border-radius:6px;font-size:.9rem}
 button{background:#2563eb;color:white;border-color:#2563eb;cursor:pointer}
+button.secondary{background:white;color:#2563eb}
 .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:1rem;margin-top:1.2rem}
 .card{background:white;border:1px solid #e5e7eb;border-radius:8px;padding:1rem;box-shadow:0 1px 2px #e5e7eb}
 .card h3{margin:0 0 .6rem;font-size:1rem;color:#1d4ed8}
@@ -41,6 +49,7 @@ canvas{max-width:100%;background:white} .form-row{display:flex;gap:.4rem;flex-wr
 <input id="cash" value="1000000" size="12" title="无台账时的模拟资金">
 <input id="accountPath" value="{account}" size="30" title="账户台账 JSON，可选">
 <button onclick="load()">生成日报</button>
+<a href="/config"><button class="secondary">配置中心</button></a>
 <a href="/api/html?date={date}&codes={codes}" target="_blank">打开 HTML 版</a>
 </header>
 <div id="status">准备就绪</div>
@@ -149,13 +158,41 @@ class DashboardState:
     def __init__(self, *, default_date: str = "2026-12-10",
                  default_codes: str = "600519,000001",
                  account_json: str | None = None,
-                 store_path: str = ".cache/astockagent/pit.duckdb"):
+                 store_path: str = ".cache/astockagent/pit.duckdb",
+                 config_path: str | None = None):
         self.default_date = default_date
         self.default_codes = default_codes
         self.account_json = account_json
         self.store_path = store_path
+        self.config_path = str(config_path or DEFAULT_CONFIG_PATH)
+        self.config = load_config(self.config_path)
         self.cache: dict[tuple[Any, ...], Any] = {}
         self.lock = threading.Lock()
+
+    def config_payload(self) -> dict[str, Any]:
+        validation = validate_config(self.config)
+        return {
+            "config_path": self.config_path,
+            "config": self.config,
+            "schema": CONFIG_SCHEMA,
+            "presets": PRESET_LABELS,
+            "validation": {k: v for k, v in validation.items() if k != "normalized"},
+            "api_key_configured": llm_key_configured(),
+        }
+
+    def apply_config(self, config: dict[str, Any]) -> dict[str, Any]:
+        validation = validate_config(config)
+        if not validation["ok"]:
+            return {
+                "ok": False, "config": self.config,
+                "validation": {k: v for k, v in validation.items() if k != "normalized"},
+            }
+        normalized = validation["normalized"]
+        save_config(normalized, self.config_path)
+        with self.lock:
+            self.config = normalized
+            self.cache.clear()
+        return {"ok": True, **self.config_payload()}
 
     def _account_fingerprint(self) -> tuple[Any, ...]:
         if not self.account_json:
@@ -185,7 +222,8 @@ class DashboardState:
             store.close()
 
     def build(self, date: str, codes: str, cash: float, fund_period: str = "2026-Q2"):
-        key = (date, codes, fund_period, cash, self._account_fingerprint())
+        key = (date, codes, fund_period, cash, self._account_fingerprint(),
+               json.dumps(self.config, sort_keys=True, ensure_ascii=False))
         with self.lock:
             if key in self.cache:
                 return self.cache[key]
@@ -195,7 +233,7 @@ class DashboardState:
             [c.strip() for c in codes.split(",") if c.strip()],
             as_of=date, fund_period=fund_period,
         )
-        bundle = DailyRunner(store=store).run(
+        bundle = DailyRunner(store=store, config=self.config).run(
             rows, date, self._load_account(cash),
             ctx={"next_trade_date": date},
         )
@@ -223,16 +261,23 @@ class _Handler(BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
         params = parse_qs(parsed.query)
         state: DashboardState = self.server.app_state  # type: ignore[attr-defined]
-        date = params.get("date", [state.default_date])[0]
-        codes = params.get("codes", [state.default_codes])[0]
-        cash = float(params.get("cash", ["1000000"])[0])
-        fund_period = params.get("fund_period", ["2026-Q2"])[0]
+        execution = state.config["execution"]
+        date = params.get("date", [execution["default_date"]])[0]
+        codes = params.get("codes", [execution["default_codes"]])[0]
+        cash = float(params.get("cash", [execution["cash"]])[0])
+        fund_period = params.get("fund_period", [execution["fund_period"]])[0]
 
         if parsed.path == "/":
             page = (SHELL.replace("{date}", html.escape(date))
                     .replace("{codes}", html.escape(codes))
                     .replace("{account}", html.escape(state.account_json or "")))
             self._send(page.encode("utf-8"), "text/html; charset=utf-8")
+            return
+        if parsed.path == "/config":
+            self._send(CONFIG_PAGE.encode("utf-8"), "text/html; charset=utf-8")
+            return
+        if parsed.path == "/api/config":
+            self._json(state.config_payload())
             return
         if parsed.path == "/api/health":
             self._json(AStockDataSource(tdx=None).health())
@@ -291,13 +336,39 @@ class _Handler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:  # noqa: N802
         parsed = urlparse(self.path)
-        if parsed.path != "/api/fill":
-            self._json({"error": "not found"})
-            return
         state: DashboardState = self.server.app_state  # type: ignore[attr-defined]
         try:
             length = int(self.headers.get("Content-Length", "0"))
             payload = json.loads(self.rfile.read(length) or b"{}")
+            if not isinstance(payload, dict):
+                raise ValueError("请求体必须是 JSON 对象")
+        except (ValueError, json.JSONDecodeError) as exc:
+            self._json({"error": f"{type(exc).__name__}: {exc}"})
+            return
+
+        if parsed.path in ("/api/config", "/api/config/validate"):
+            try:
+                if payload.get("preset"):
+                    candidate = apply_preset(str(payload["preset"]), state.config)
+                else:
+                    candidate = copy.deepcopy(state.config)
+                    for key, value in payload.items():
+                        set_value(candidate, str(key), value)
+                if parsed.path == "/api/config/validate":
+                    result = validate_config(candidate)
+                    self._json({k: v for k, v in result.items() if k != "normalized"})
+                else:
+                    self._json(state.apply_config(candidate))
+            except ValueError as exc:
+                self._json({"ok": False, "error": str(exc)})
+            return
+        if parsed.path == "/api/config/reset":
+            self._json(state.apply_config(default_config()))
+            return
+        if parsed.path != "/api/fill":
+            self._json({"error": "not found"})
+            return
+        try:
             if not state.account_json:
                 raise ValueError("请先以 --account-json 指定台账文件")
             path = Path(state.account_json)
@@ -321,7 +392,7 @@ class _Handler(BaseHTTPRequestHandler):
             with state.lock:
                 state.cache.clear()
             self._json({"ok": True, **result})
-        except (ValueError, KeyError, TypeError, json.JSONDecodeError) as exc:
+        except (ValueError, KeyError, TypeError) as exc:
             self._json({"error": f"{type(exc).__name__}: {exc}"})
 
 
@@ -329,11 +400,13 @@ def serve(host: str = "127.0.0.1", port: int = 8765, *,
           default_date: str = "2026-12-10",
           default_codes: str = "600519,000001",
           account_json: str | None = None,
-          store_path: str = ".cache/astockagent/pit.duckdb") -> None:
+          store_path: str = ".cache/astockagent/pit.duckdb",
+          config_path: str | None = None) -> None:
     server = ThreadingHTTPServer((host, port), _Handler)
     server.app_state = DashboardState(  # type: ignore[attr-defined]
         default_date=default_date, default_codes=default_codes,
-        account_json=account_json, store_path=store_path)
+        account_json=account_json, store_path=store_path,
+        config_path=config_path)
     print(f"R2E-Alpha dashboard: http://{host}:{port}")
     try:
         server.serve_forever()

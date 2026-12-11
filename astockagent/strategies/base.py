@@ -72,6 +72,20 @@ class StrategyPlugin(ABC):
         )
 
 
+def strategy_weights(ctx: dict[str, Any] | None, strategy_id: str,
+                     defaults: dict[str, float]) -> dict[str, float]:
+    """从运行上下文读取配置化因子权重；未提供配置时保持类默认值。"""
+    config = (ctx or {}).get("config") or {}
+    overrides = config.get("strategies", {}).get(strategy_id, {}) \
+        if isinstance(config, dict) else {}
+    weights = dict(defaults)
+    if isinstance(overrides, dict):
+        for key, value in overrides.items():
+            if key in weights and isinstance(value, (int, float)) and not isinstance(value, bool):
+                weights[key] = max(0.0, float(value))
+    return weights
+
+
 def number(row: dict[str, Any], key: str, default: float | None = None) -> float | None:
     value = row.get(key)
     if value is None:
@@ -82,4 +96,4 @@ def number(row: dict[str, Any], key: str, default: float | None = None) -> float
         return default
 
 
-__all__ = ["StrategyOutput", "StrategyPlugin", "clamp", "number"]
+__all__ = ["StrategyOutput", "StrategyPlugin", "clamp", "number", "strategy_weights"]

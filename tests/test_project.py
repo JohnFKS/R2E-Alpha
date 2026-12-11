@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+import http.client
+import json
 import sys
+import threading
+from http.server import ThreadingHTTPServer
 from unittest.mock import MagicMock
 
 import pandas as pd
@@ -10,6 +14,9 @@ import pytest
 
 from astockagent.__main__ import main
 from astockagent.account import AccountLedger, record_fill
+from astockagent.config import (
+    apply_preset, default_config, load_config, save_config, validate_config,
+)
 from astockagent.datasource.fund_holding import (
     FundHoldingSource,
     aggregate_announce_date,
@@ -587,3 +594,95 @@ def test_dashboard_account_view_and_visualization_shell(tmp_path):
         assert token in SHELL
     assert "{date}" in SHELL and "{codes}" in SHELL
     assert state._account_fingerprint()[0] == "file"
+
+
+def test_config_default_validation_presets_and_persistence(tmp_path):
+    config = default_config()
+    result = validate_config(config)
+    assert result["ok"] and not [i for i in result["issues"] if i["level"] == "error"]
+
+    flow_heavy = default_config()
+    flow_heavy["fusion"]["institutional_flow"] = 0.50
+    assert not validate_config(flow_heavy)["ok"]
+    fund_heavy = default_config()
+    fund_heavy["strategies"]["multi_factor"]["fund_flow_score"] = 0.30
+    assert not validate_config(fund_heavy)["ok"]
+
+    conservative = apply_preset("conservative")
+    assert conservative["risk"]["max_position_weight"] == 0.15
+    assert conservative["fusion"]["institutional_flow"] == 0.10
+    path = tmp_path / "config.json"
+    save_config(conservative, path)
+    assert load_config(path)["fusion"] == conservative["fusion"]
+    with pytest.raises(ValueError):
+        apply_preset("unknown")
+
+
+def test_config_overrides_strategy_weights_fusion_and_risk():
+    row = {
+        "roe": 0.20, "fcf_yield": 0.0, "pe_pct": 0.9, "pb_pct": 0.9,
+        "dividend_yield": 0.0, "pledge_ratio": 0.5,
+        "quality_score": 0.9, "valuation_score": 0.2, "growth_score": 0.3,
+        "fund_flow_score": 0.1, "technical_score": 0.4,
+    }
+    baseline = run_plugins(row)
+    config = default_config()
+    config["strategies"]["buffett_value"] = {
+        "roe": 1.0, "fcf": 0.0, "safety": 0.0,
+        "dividend": 0.0, "governance": 0.0,
+    }
+    changed = run_plugins(row, {"config": config})
+    assert changed[0].raw_score > baseline[0].raw_score
+
+    fused = fuse(baseline, weights={"multi_factor": 1.0})
+    assert fused["composite_score"] == round(
+        fused["strategy_scores"]["multi_factor"], 4)
+
+    config["risk"]["max_position_weight"] = 0.13
+    runner = DailyRunner(config=config)
+    assert runner.risk.limits.max_position_weight == 0.13
+    assert runner.config is config
+
+
+def test_config_http_api_validates_saves_and_applies_preset(tmp_path):
+    from astockagent.web.config_page import CONFIG_PAGE
+    from astockagent.web.dashboard import DashboardState, _Handler
+
+    assert "配置中心" in CONFIG_PAGE and "智能校验" in CONFIG_PAGE
+    path = tmp_path / "config.json"
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    server.app_state = DashboardState(config_path=str(path))  # type: ignore[attr-defined]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    def request(method: str, route: str, body: dict | None = None) -> dict:
+        conn = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=5)
+        headers = {"Content-Type": "application/json"} if body is not None else {}
+        conn.request(method, route, json.dumps(body) if body is not None else None, headers)
+        response = conn.getresponse()
+        data = json.loads(response.read())
+        conn.close()
+        return data
+
+    try:
+        payload = request("GET", "/api/config")
+        assert payload["config"]["risk"]["max_position_weight"] == 0.20
+        assert payload["api_key_configured"] in (True, False)
+        assert len(payload["schema"]) >= 5
+
+        rejected = request("POST", "/api/config", {"fusion.institutional_flow": 0.50})
+        assert rejected["ok"] is False and not path.exists()
+        saved = request("POST", "/api/config", {"fusion.institutional_flow": 0.10})
+        assert saved["ok"] is True and path.exists()
+        assert load_config(path)["fusion"]["institutional_flow"] == 0.10
+        preset = request("POST", "/api/config", {"preset": "conservative"})
+        assert preset["config"]["risk"]["max_position_weight"] == 0.15
+        assert load_config(path)["fusion"]["multi_factor"] == 0.45
+        checked = request("POST", "/api/config/validate", {"risk.max_position_weight": 0.18})
+        assert checked["ok"] is True
+        reset = request("POST", "/api/config/reset")
+        assert reset["config"]["risk"]["max_position_weight"] == 0.20
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
