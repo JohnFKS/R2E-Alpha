@@ -469,3 +469,46 @@ def test_newcomer_readiness_and_html_charts():
         "returns": [0.01, -0.005, 0.02],
     })
     assert html_text.count("data:image/png;base64") == 1  # 样本进度图
+
+
+def test_review_last_30d_uses_only_recent_window():
+    from astockagent.backtest import review_last_30d
+    source = MagicMock()
+    source.digits.return_value = "300750"
+    dates = pd.date_range("2025-08-01", periods=120).strftime("%Y-%m-%d").tolist()
+    bars = pd.DataFrame({
+        "date": dates,
+        "open": [100 + i * 0.2 for i in range(120)],
+        "high": [100.01 + i * 0.2 for i in range(120)],
+        "low": [99 + i * 0.2 for i in range(120)],
+        "close": [100 + i * 0.2 for i in range(120)],
+        "volume": [1000 + i * 100 for i in range(120)],
+    })
+    source.daily_bars.return_value = bars
+    report = review_last_30d(source, "300750", as_of=dates[-1])
+    assert report.window_days <= 30
+    assert report.trades == len(report.trades_detail)
+    assert all(t["source"] == "review_30d" and t["is_paper"] for t in report.trades_detail)
+    assert all(t["signal_date"] < t["entry_date"] <= t["exit_date"] <= dates[-1]
+               for t in report.trades_detail)
+    assert 0 <= report.win_rate <= 1
+    assert report.cumulative_ret > -1
+
+
+def test_review_html_contains_summary_and_chart():
+    from astockagent.backtest import Review30DReport
+    from astockagent.web import render_review_html
+    reports = [Review30DReport(
+        stock_code="300750", strategy="multi_factor", as_of="2026-12-11",
+        window_days=30, evaluated_signals=1, trades=1, wins=1, win_rate=1.0,
+        payoff_ratio=2.0, avg_ret=0.02, cumulative_ret=0.02,
+        trades_detail=[{
+            "signal_date": "2026-12-01", "entry_date": "2026-12-02",
+            "exit_date": "2026-12-05", "entry_price": 100.0,
+            "exit_price": 102.0, "ret": 0.02, "held_days": 3,
+            "source": "review_30d", "is_paper": True,
+        }],
+    )]
+    text = render_review_html(reports)
+    for token in ("汇总", "逐笔明细", "data:image/png;base64", "300750"):
+        assert token in text

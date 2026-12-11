@@ -8,7 +8,7 @@ from ..storage.store import PITStore
 
 CHECKLIST = [
     {"step": 1, "title": "先看懂系统输出", "action": "阅读日报中的证据链、风险标记和置信分，确认自己能解释每一条信号的来源。"},
-    {"step": 2, "title": "完成回测冷启动", "action": "对关注标的运行 cold-start，生成带成本与滑点的历史模拟样本；这些不是真实成交。"},
+    {"step": 2, "title": "先做最近30日复盘", "action": "没有历史数据时，直接运行 review 命令回顾最近30个交易日；再按需用 cold-start 生成更长的带成本模拟样本。"},
     {"step": 3, "title": "只用模拟盘", "action": "在至少 30 笔模拟成交之前，禁止实盘录入条件单；每笔都用 settle 上报结果。"},
     {"step": 4, "title": "单笔风险不超过 1%", "action": "模拟阶段按账户权益 1% 承担单笔最大亏损，先练习止损纪律。"},
     {"step": 5, "title": "检查真实样本", "action": "用 newcomer --check 查看真实样本数；未达 30 笔前，系统会把仓位上限减半并降低置信。"},

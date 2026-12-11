@@ -6,7 +6,7 @@
 
 from .account import AccountLedger
 from .agents import AgentOrchestrator, AgentState
-from .backtest import ColdStartEngine, evaluate_signals
+from .backtest import ColdStartEngine, evaluate_signals, review_last_30d
 from .guides import readiness, render_guide
 from .datasource import AStockDataSource, FundHoldingSource
 from .storage import PITStore
@@ -22,5 +22,5 @@ __all__ = [
     "ColdStartEngine", "DailyRunner", "FundHoldingSource", "PITStore",
     "ResearchCollector", "RiskAgent", "evaluate_signals", "fuse",
     "readiness", "render_bundle", "render_guide", "render_html",
-    "run_plugins", "save_html", "serve",
+    "review_last_30d", "run_plugins", "save_html", "serve",
 ]

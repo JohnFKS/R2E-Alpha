@@ -85,7 +85,29 @@ def main() -> None:
     newcomer = sub.add_parser("newcomer", help="新手引导与样本就绪度检查")
     newcomer.add_argument("--store", default=".cache/astockagent/pit.duckdb")
 
+    review = sub.add_parser("review", help="最近 30 个交易日复盘（无需真实成交样本）")
+    review.add_argument("--codes", required=True)
+    review.add_argument("--date", default="2026-12-11")
+    review.add_argument("--strategy", default="multi_factor",
+                        choices=["multi_factor", "growth_momentum", "buffett_value"])
+    review.add_argument("--output", help="复盘 HTML 输出路径")
+
     args = parser.parse_args()
+
+    if args.cmd == "review":
+        from .backtest import review_last_30d  # noqa: PLC0415
+        from .datasource import AStockDataSource  # noqa: PLC0415
+        from .web import save_review_html  # noqa: PLC0415
+        source = AStockDataSource(tdx=None)
+        reports = [
+            review_last_30d(source, code, args.strategy, as_of=args.date)
+            for code in [c.strip() for c in args.codes.split(",") if c.strip()]
+        ]
+        print(json.dumps([r.to_dict() for r in reports], ensure_ascii=False, indent=2))
+        if args.output:
+            save_review_html(reports, args.output)
+            print(f"已写入 {args.output}", file=sys.stderr)
+        return
 
     if args.cmd == "newcomer":
         from .guides import readiness, render_guide  # noqa: PLC0415

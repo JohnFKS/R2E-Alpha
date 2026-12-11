@@ -48,6 +48,7 @@ pre{white-space:pre-wrap;font-size:.8rem;max-height:260px;overflow:auto}
 <div class="card"><h3>Agent 结论</h3><div id="agents">—</div></div>
 <div class="card"><h3>新手引导</h3><div id="newcomer">—</div></div>
 <div class="card"><h3>样本进度</h3><div id="samples">—</div></div>
+<div class="card"><h3>30日复盘</h3><div id="review">—</div></div>
 </div>
 <p class="note">仅投研辅助，不构成投资建议；条件单须人工复核，资金流只做验证。</p>
 <script>
@@ -76,6 +77,10 @@ function load(){{
  }}).catch(e=>document.getElementById('status').textContent='错误: '+e);
  fetch('/api/newcomer').then(r=>r.json()).then(n=>{{
   document.getElementById('newcomer').innerHTML='<p><b>'+esc(n.stage)+'</b></p><p>'+esc(n.next_action)+'</p>';
+ }});
+ fetch('/api/review?codes='+encodeURIComponent(c)+'&date='+encodeURIComponent(d)).then(r=>r.json()).then(rev=>{{
+  const rows=(rev.reports||[]).map(x=>[x.stock_code,x.trades,(x.win_rate*100).toFixed(1)+'%',x.payoff_ratio.toFixed(2),(x.cumulative_ret*100).toFixed(2)+'%']);
+  document.getElementById('review').innerHTML=table(rows,['标的','交易','胜率','盈亏比','累计']);
  }});
 }}
 window.onload=load;
@@ -144,6 +149,15 @@ class _Handler(BaseHTTPRequestHandler):
         if parsed.path == "/api/newcomer":
             from ..guides import readiness  # noqa: PLC0415
             self._json(readiness(PITStore()))
+            return
+        if parsed.path == "/api/review":
+            from ..backtest import review_last_30d  # noqa: PLC0415
+            reports = [
+                review_last_30d(AStockDataSource(tdx=None), item.strip(),
+                                as_of=date).to_dict()
+                for item in codes.split(",") if item.strip()
+            ]
+            self._json({"reports": reports})
             return
         if parsed.path in ("/api/report", "/api/html"):
             try:
