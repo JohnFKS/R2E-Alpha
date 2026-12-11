@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import sys
 from unittest.mock import MagicMock
 
 import pandas as pd
 import pytest
 
-from astockagent.account import AccountLedger
+from astockagent.__main__ import main
+from astockagent.account import AccountLedger, record_fill
 from astockagent.datasource.fund_holding import (
     FundHoldingSource,
     aggregate_announce_date,
@@ -512,3 +514,76 @@ def test_review_html_contains_summary_and_chart():
     text = render_review_html(reports)
     for token in ("汇总", "逐笔明细", "data:image/png;base64", "300750"):
         assert token in text
+
+
+def test_record_fill_updates_ledger_and_order_status(tmp_path):
+    store = PITStore(tmp_path / "orders.duckdb")
+    store.save_order("2026-12-10", {
+        "stock_code": "600519", "direction": "buy", "trigger_price": 100.0,
+        "limit_price": 100.2, "quantity": 100, "stop_loss": 90.0,
+        "take_profit": 120.0, "confidence": 0.7, "evidence": ["ROE稳定"],
+    })
+    assert store.orders()[0]["status"] == "pending"
+    assert store.orders()[0]["evidence"] == ["ROE稳定"]
+
+    ledger = AccountLedger(cash=200000.0)
+    result = record_fill(
+        ledger, code="600519", direction="buy", quantity=100, price=100.0,
+        trade_date="2026-12-11", industry="食品饮料", store=store,
+    )
+    assert result["order_status_updated"] == 1
+    assert ledger.cash == 190000.0
+    assert store.orders()[0]["status"] == "filled"
+    sell = record_fill(
+        ledger, code="600519", direction="sell", quantity=100, price=110.0,
+        trade_date="2026-12-12", store=store,
+    )
+    assert sell["order_status_updated"] == 0
+    assert ledger.cash == 201000.0
+    assert ledger.positions["600519"]["industry"] == "食品饮料"
+    store.close()
+
+
+def test_account_cli_init_show_and_fill(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(sys, "argv", ["astockagent", "account", "init",
+                                      "--file", "ledger.json", "--cash", "300000"])
+    main()
+    assert "已初始化台账" in capsys.readouterr().out
+    store = PITStore(tmp_path / "pit.duckdb")
+    store.save_order("2026-12-10", {
+        "stock_code": "000001", "direction": "buy", "trigger_price": 10.0,
+        "limit_price": 10.02, "quantity": 100, "stop_loss": 9.0,
+        "take_profit": 12.0, "confidence": 0.7, "evidence": [],
+    })
+    store.close()
+    monkeypatch.setattr(sys, "argv", [
+        "astockagent", "account", "fill", "--file", "ledger.json",
+        "--code", "000001", "--direction", "buy", "--quantity", "100",
+        "--price", "10.0", "--date", "2026-12-11", "--store", "pit.duckdb",
+    ])
+    main()
+    assert '"order_status_updated": 1' in capsys.readouterr().out
+    monkeypatch.setattr(sys, "argv", ["astockagent", "account", "show",
+                                      "--file", "ledger.json", "--store", "pit.duckdb"])
+    main()
+    text = capsys.readouterr().out
+    assert '"total_equity": 300000.0' in text and '"status": "filled"' in text
+    ledger = AccountLedger.from_json(tmp_path / "ledger.json")
+    assert len(ledger.fills) == 1 and ledger.fills[0]["code"] == "000001"
+
+
+def test_dashboard_account_view_and_visualization_shell(tmp_path):
+    from astockagent.web.dashboard import SHELL, DashboardState
+
+    path = tmp_path / "account.json"
+    AccountLedger(cash=120000.0).to_json(path)
+    store_path = str(tmp_path / "pit.duckdb")
+    state = DashboardState(account_json=str(path), store_path=store_path)
+    view = state.account_view(cash=999.0)
+    assert view["snapshot"]["total_equity"] == 120000.0
+    assert view["account_json"] == str(path) and view["orders"] == []
+    for token in ("scoreChart", "orderStatus", "postFill", "accountPath"):
+        assert token in SHELL
+    assert "{date}" in SHELL and "{codes}" in SHELL
+    assert state._account_fingerprint()[0] == "file"

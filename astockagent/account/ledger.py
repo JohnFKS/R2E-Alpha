@@ -49,6 +49,8 @@ class AccountLedger:
             raise ValueError("成交数量必须是 100 的正整数倍")
         amount = quantity * price
         position = dict(self.positions.get(code, {"shares": 0, "cost": 0.0, "industry": industry}))
+        if industry == "未知" and position.get("industry", "未知") != "未知":
+            industry = position["industry"]
         old_shares = int(position["shares"])
         if direction == "buy":
             if amount > self.cash:
@@ -83,4 +85,28 @@ class AccountLedger:
         return cls(**data)
 
 
-__all__ = ["AccountLedger"]
+def record_fill(ledger: AccountLedger, *, code: str, direction: str, quantity: int,
+                price: float, trade_date: str, industry: str = "未知",
+                store: Any | None = None, order_date: str | None = None) -> dict[str, Any]:
+    """统一的成交上报入口：更新台账，并把买入成交回填到对应条件单。
+
+    order_date 是条件单生成日（不是成交日）；不传时自动匹配最近一条待成交单。
+    """
+    code = str(code).zfill(6)
+    ledger.report_fill(code, direction, quantity, price, trade_date, industry)
+    updated = 0
+    if store is not None and direction == "buy":
+        if order_date:
+            updated = store.update_order_status(order_date, code, "filled")
+        else:
+            updated = store.mark_order_filled(code)
+    return {
+        "code": code, "direction": direction, "quantity": quantity,
+        "price": price, "trade_date": trade_date,
+        "order_status_updated": updated,
+        "cash": ledger.cash,
+        "positions": ledger.positions,
+    }
+
+
+__all__ = ["AccountLedger", "record_fill"]

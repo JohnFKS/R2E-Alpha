@@ -1,4 +1,4 @@
-"""项目 CLI：health / fund-holding / daily。"""
+"""项目 CLI：health / fund-holding / daily / run / settle / account / web / html / first-day / cold-start / newcomer / review。"""
 
 from __future__ import annotations
 
@@ -58,12 +58,15 @@ def main() -> None:
     web.add_argument("--port", type=int, default=8765)
     web.add_argument("--date", default="2026-12-10")
     web.add_argument("--codes", default="600519,000001")
+    web.add_argument("--account-json", help="账户台账 JSON，仪表盘读取真实持仓并支持成交上报")
+    web.add_argument("--store", default=".cache/astockagent/pit.duckdb")
 
     html_cmd = sub.add_parser("html", help="生成单文件 HTML 日报")
     html_cmd.add_argument("--codes", required=True)
     html_cmd.add_argument("--date", required=True)
     html_cmd.add_argument("--fund-period", default="2026-Q2")
     html_cmd.add_argument("--cash", type=float, default=1000000.0)
+    html_cmd.add_argument("--account-json", help="账户台账 JSON（优先于 --cash）")
     html_cmd.add_argument("--output", default="report.html")
 
     first = sub.add_parser("first-day", help="首日模拟盘条件单（禁止直接实盘录入）")
@@ -72,7 +75,28 @@ def main() -> None:
     first.add_argument("--next-date", default="2026-12-11")
     first.add_argument("--fund-period", default="2026-Q2")
     first.add_argument("--cash", type=float, default=1000000.0)
+    first.add_argument("--account-json", help="账户台账 JSON（优先于 --cash）")
     first.add_argument("--output")
+
+    account = sub.add_parser("account", help="账户台账：初始化、查看、上报成交")
+    account_actions = account.add_subparsers(dest="account_cmd", required=True)
+    account_init = account_actions.add_parser("init", help="初始化台账 JSON")
+    account_init.add_argument("--file", default=".cache/astockagent/account.json")
+    account_init.add_argument("--cash", type=float, required=True)
+    account_init.add_argument("--force", action="store_true", help="允许覆盖已有台账")
+    account_show = account_actions.add_parser("show", help="查看台账快照与成交记录")
+    account_show.add_argument("--file", default=".cache/astockagent/account.json")
+    account_show.add_argument("--store", default=".cache/astockagent/pit.duckdb")
+    account_fill = account_actions.add_parser("fill", help="上报成交并回填条件单状态")
+    account_fill.add_argument("--file", default=".cache/astockagent/account.json")
+    account_fill.add_argument("--code", required=True)
+    account_fill.add_argument("--direction", choices=["buy", "sell"], required=True)
+    account_fill.add_argument("--quantity", type=int, required=True)
+    account_fill.add_argument("--price", type=float, required=True)
+    account_fill.add_argument("--date", required=True, help="成交日期 YYYY-MM-DD")
+    account_fill.add_argument("--industry", default="未知")
+    account_fill.add_argument("--order-date", help="对应条件单生成日；不传则自动匹配最近待成交单")
+    account_fill.add_argument("--store", default=".cache/astockagent/pit.duckdb")
 
     cold = sub.add_parser("cold-start", help="生成 PIT 回测冷启动样本（非真实成交）")
     cold.add_argument("--codes", required=True)
@@ -135,6 +159,41 @@ def main() -> None:
         print(json.dumps(summary, ensure_ascii=False, indent=2))
         return
 
+    if args.cmd == "account":
+        from .account import AccountLedger, record_fill  # noqa: PLC0415
+        from .storage import PITStore  # noqa: PLC0415
+        path = Path(args.file)
+        if args.account_cmd == "init":
+            if path.exists() and not args.force:
+                print(f"台账已存在：{path}；如确认重建请加 --force", file=sys.stderr)
+                return
+            path.parent.mkdir(parents=True, exist_ok=True)
+            AccountLedger(cash=args.cash).to_json(path)
+            print(f"已初始化台账：{path}")
+            return
+        if not path.exists():
+            print(f"台账不存在：{path}；请先执行 account init", file=sys.stderr)
+            return
+        ledger = AccountLedger.from_json(path)
+        if args.account_cmd == "show":
+            store = PITStore(args.store)
+            print(json.dumps({
+                "snapshot": ledger.snapshot(),
+                "orders": store.orders(),
+            }, ensure_ascii=False, indent=2, default=_default))
+            store.close()
+            return
+        store = PITStore(args.store)
+        result = record_fill(
+            ledger, code=args.code, direction=args.direction, quantity=args.quantity,
+            price=args.price, trade_date=args.date, industry=args.industry,
+            store=store, order_date=args.order_date,
+        )
+        ledger.to_json(path)
+        store.close()
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return
+
     if args.cmd == "health":
         from .datasource import AStockDataSource  # noqa: PLC0415
         result = AStockDataSource(tdx=None).health()
@@ -143,7 +202,8 @@ def main() -> None:
 
     if args.cmd == "web":
         from .web import serve  # noqa: PLC0415
-        serve(port=args.port, default_date=args.date, default_codes=args.codes)
+        serve(port=args.port, default_date=args.date, default_codes=args.codes,
+              account_json=args.account_json, store_path=args.store)
         return
 
     if args.cmd in ("html", "first-day"):
@@ -157,8 +217,10 @@ def main() -> None:
         store = PITStore(".cache/astockagent/pit.duckdb")
         rows = ResearchCollector(source, store).build_rows(
             codes, as_of=args.date, fund_period=args.fund_period)
+        ledger = (AccountLedger.from_json(args.account_json) if args.account_json
+                  else AccountLedger(cash=args.cash))
         bundle = DailyRunner(store=store).run(
-            rows, args.date, AccountLedger(cash=args.cash),
+            rows, args.date, ledger,
             ctx={"next_trade_date": args.next_date if args.cmd == "first-day" else args.date},
             paper=args.cmd == "first-day",
         )

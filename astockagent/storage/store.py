@@ -151,6 +151,51 @@ class PITStore:
         return self.upsert("condition_order", pd.DataFrame([row]),
                            ["trade_date", "code", "direction"])
 
+    def update_order_status(self, trade_date: str, code: str, status: str,
+                            direction: str = "buy") -> int:
+        """成交上报后回填条件单状态：pending / filled / canceled。"""
+        if status not in ("pending", "filled", "canceled"):
+            raise ValueError(f"未知条件单状态 {status!r}")
+        result = self.con.execute(
+            "UPDATE condition_order SET status = ? WHERE trade_date = CAST(? AS DATE) "
+            "AND code = ? AND direction = ?",
+            [status, trade_date, str(code).zfill(6), direction],
+        )
+        return result.rowcount or 0
+
+    def mark_order_filled(self, code: str, *, direction: str = "buy",
+                          trade_date: str | None = None) -> int:
+        """未指定条件单日期时，回填该标的最近一条待成交条件单。"""
+        code = str(code).zfill(6)
+        if trade_date:
+            return self.update_order_status(trade_date, code, "filled", direction)
+        row = self.con.execute(
+            "SELECT trade_date FROM condition_order WHERE code = ? AND direction = ? "
+            "AND status = 'pending' ORDER BY trade_date DESC LIMIT 1",
+            [code, direction],
+        ).fetchone()
+        return self.update_order_status(str(row[0]), code, "filled", direction) if row else 0
+
+    def orders(self, *, trade_date: str | None = None,
+               status: str | None = None) -> list[dict[str, Any]]:
+        sql = "SELECT * FROM condition_order WHERE 1=1"
+        params: list[Any] = []
+        if trade_date:
+            sql += " AND trade_date = CAST(? AS DATE)"
+            params.append(trade_date)
+        if status:
+            sql += " AND status = ?"
+            params.append(status)
+        sql += " ORDER BY trade_date DESC, code"
+        rows = self.query(sql, params)
+        records = rows.to_dict("records")
+        for record in records:
+            if record.get("trade_date") is not None:
+                record["trade_date"] = str(record["trade_date"])[:10]
+            evidence = record.get("evidence_json")
+            record["evidence"] = json.loads(evidence) if evidence else []
+        return records
+
     # ---------- 一致预期历史：用于计算真实预期上调幅度 ----------
     def save_consensus(self, trade_date: str, code: str, *,
                        analyst_count: int | None, eps_mean: float | None,
