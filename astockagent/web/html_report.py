@@ -41,6 +41,57 @@ def _chart_strategy_scores(bundle: DailyBundle) -> str:
     return base64.b64encode(buffer.getvalue()).decode("ascii")
 
 
+def _chart_factors(bundle: DailyBundle) -> str:
+    row = (bundle.agent_state.research_rows[:1] if bundle.agent_state
+           and bundle.agent_state.research_rows else [])
+    if not row:
+        return ""
+    keys = ["quality_score", "valuation_score", "growth_score",
+            "fund_flow_score", "technical_score"]
+    labels = ["Quality", "Value", "Growth", "Flow", "Tech"]
+    values = [float(row[0].get(k) or 0) for k in keys]
+    fig = plt.figure(figsize=(4.2, 4.2))
+    ax = fig.add_subplot(111, polar=True)
+    angles = [i / len(keys) * 2 * 3.14159265 for i in range(len(keys))]
+    ax.plot(angles + angles[:1], values + values[:1], linewidth=2)
+    ax.fill(angles + angles[:1], values + values[:1], alpha=0.2)
+    ax.set_xticks(angles)
+    ax.set_xticklabels(labels)
+    ax.set_ylim(0, 1)
+    ax.set_title("Factor Radar")
+    fig.tight_layout()
+    buffer = io.BytesIO()
+    fig.savefig(buffer, format="png", dpi=120)
+    plt.close(fig)
+    return base64.b64encode(buffer.getvalue()).decode("ascii")
+
+
+def _chart_samples(sample_stats: dict[str, Any] | None) -> str:
+    if not sample_stats:
+        return ""
+    real = int(sample_stats.get("real_samples", 0))
+    backtest = int(sample_stats.get("backtest_samples", 0))
+    returns = [float(r) for r in sample_stats.get("returns", [])]
+    fig, axes = plt.subplots(1, 2 if returns else 1, figsize=(9, 3.2))
+    if not isinstance(axes, (list, tuple)) and not hasattr(axes, "__len__"):
+        axes = [axes]
+    axes[0].bar(["Real", "Backtest", "Target"], [real, backtest, 30],
+                color=["#2563eb", "#93c5fd", "#e5e7eb"])
+    axes[0].set_title("Sample Progress")
+    if returns:
+        equity = [1.0]
+        for value in returns:
+            equity.append(equity[-1] * (1 + value))
+        axes[1].plot(equity, color="#16a34a")
+        axes[1].axhline(1.0, color="#9ca3af", linestyle="--")
+        axes[1].set_title("Cumulative Return (net of costs)")
+    fig.tight_layout()
+    buffer = io.BytesIO()
+    fig.savefig(buffer, format="png", dpi=120)
+    plt.close(fig)
+    return base64.b64encode(buffer.getvalue()).decode("ascii")
+
+
 def _table(headers: list[str], rows: list[list[Any]]) -> str:
     head = "".join(f"<th>{html.escape(str(h))}</th>" for h in headers)
     body = "".join(
@@ -50,7 +101,8 @@ def _table(headers: list[str], rows: list[list[Any]]) -> str:
     return f"<table><thead><tr>{head}</tr></thead><tbody>{body}</tbody></table>"
 
 
-def render_html(bundle: DailyBundle, *, title: str = "R2E-Alpha 研究日报") -> str:
+def render_html(bundle: DailyBundle, *, title: str = "R2E-Alpha 研究日报",
+                sample_stats: dict[str, Any] | None = None) -> str:
     cards = bundle.signal_cards
     card_table = _table(
         ["标的", "综合分", "置信分", "状态", "策略分", "风控原因"],
@@ -82,9 +134,13 @@ def render_html(bundle: DailyBundle, *, title: str = "R2E-Alpha 研究日报") -
             agent_rows.append([name, str(output.get("conclusion", ""))[:300],
                                output.get("confidence")])
     agent_table = _table(["Agent", "结论", "置信"], agent_rows)
-    chart = _chart_strategy_scores(bundle)
-    chart_html = (f'<img class="chart" src="data:image/png;base64,{chart}" alt="strategy scores">'
-                  if chart else "")
+    charts = [c for c in (
+        _chart_strategy_scores(bundle), _chart_factors(bundle),
+        _chart_samples(sample_stats),
+    ) if c]
+    chart_html = "".join(
+        f'<img class="chart" src="data:image/png;base64,{c}" alt="chart">' for c in charts
+    )
 
     return f"""<!DOCTYPE html>
 <html lang="zh-CN"><head><meta charset="utf-8">
@@ -108,10 +164,11 @@ th{{background:#eff6ff}} .chart{{max-width:100%;background:white;border:1px soli
 </body></html>"""
 
 
-def save_html(bundle: DailyBundle, path: str | Path) -> Path:
+def save_html(bundle: DailyBundle, path: str | Path, *,
+              sample_stats: dict[str, Any] | None = None) -> Path:
     destination = Path(path)
     destination.parent.mkdir(parents=True, exist_ok=True)
-    destination.write_text(render_html(bundle), encoding="utf-8")
+    destination.write_text(render_html(bundle, sample_stats=sample_stats), encoding="utf-8")
     return destination
 
 

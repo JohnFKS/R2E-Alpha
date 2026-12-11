@@ -92,6 +92,12 @@ class RiskAgent:
             reasons.append(f"当日新增条件单已达上限 {limits.max_new_orders}")
 
         cap = limits.max_position_weight
+        if signal.get("sample_source") in ("backtest", "mixed") or float(
+                signal.get("confidence_cap", 1.0)) < 1:
+            warnings.append(
+                f"样本含回测数据（真实 {signal.get('real_samples', 0)} / "
+                f"回测 {signal.get('backtest_samples', 0)}），未经实盘验证，仓位减半")
+            cap *= 0.5
         if strategy == "buffett_value":
             cap = min(cap, limits.buffett_cap)
         elif strategy == "growth_momentum":

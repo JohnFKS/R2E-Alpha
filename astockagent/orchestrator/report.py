@@ -15,6 +15,8 @@ def render_card(card: dict[str, Any]) -> str:
     ]
     if card["evidence"]:
         lines.append("证据：" + "；".join(card["evidence"][:6]))
+    if card.get("cold_start"):
+        lines.append(f"冷启动提示：样本来源 {card.get('sample_source')}，置信分已封顶，仓位减半")
     if card["risk_flags"]:
         lines.append("风险标记：" + "、".join(card["risk_flags"]))
     if card["risk_reasons"]:

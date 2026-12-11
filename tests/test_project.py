@@ -421,3 +421,51 @@ def test_html_report_contains_chart_and_sections():
     text = render_html(bundle)
     for token in ("策略信号卡", "条件单候选", "观察池", "资金预警", "data:image/png;base64"):
         assert token in text
+
+
+def test_cold_start_generates_pit_samples(tmp_path):
+    from astockagent.backtest import ColdStartEngine
+    source = MagicMock()
+    source.digits.return_value = "600519"
+    dates = pd.date_range("2020-01-01", periods=120).strftime("%Y-%m-%d").tolist()
+    bars = pd.DataFrame({
+        "date": dates,
+        "open": [100 + i * 0.2 for i in range(120)],
+        "high": [100.01 + i * 0.2 for i in range(120)],
+        "low": [99 + i * 0.2 for i in range(120)],
+        "close": [100 + i * 0.2 for i in range(120)],
+        "volume": [1000 + i * 100 for i in range(120)],
+    })
+    source.daily_bars.return_value = bars
+    store = PITStore(tmp_path / "cold.duckdb")
+    outcomes = ColdStartEngine(source, store).generate("600519", "multi_factor",
+                                                        start="2020-01-01", end="2020-04-30")
+    assert outcomes
+    assert all(o["source"] == "backtest" and o["is_paper"] for o in outcomes)
+    assert all(o["trade_date"] > dates[59] for o in outcomes)  # 信号在入场之前
+    stats = store.signal_statistics("600519")
+    assert stats["backtest_samples"] == len(outcomes)
+    assert stats["real_samples"] == 0 and stats["confidence_cap"] == 0.70
+    assert ColdStartEngine(source, store).generate(
+        "600519", "institutional_flow") == []
+    store.close()
+
+
+def test_newcomer_readiness_and_html_charts():
+    from astockagent.guides import readiness, render_guide
+    from astockagent.orchestrator.daily import DailyBundle
+    from astockagent.web import render_html
+    store = MagicMock()
+    store.sample_overview.return_value = {
+        "real_samples": 5, "backtest_samples": 40, "ready_for_live": False,
+        "remaining_real_samples": 25,
+    }
+    state = readiness(store)
+    assert state["stage"] == "模拟盘阶段" and "25" in state["next_action"]
+    assert "新手" in render_guide(state)
+    bundle = DailyBundle(trade_date="2026-12-11")
+    html_text = render_html(bundle, sample_stats={
+        "real_samples": 5, "backtest_samples": 40,
+        "returns": [0.01, -0.005, 0.02],
+    })
+    assert html_text.count("data:image/png;base64") == 1  # 样本进度图

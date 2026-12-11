@@ -23,6 +23,11 @@ class PITStore:
     def init_schema(self) -> None:
         for ddl in DDL.values():
             self.con.execute(ddl)
+        # 兼容早期版本创建的 signal_outcome 表
+        self.con.execute(
+            "ALTER TABLE signal_outcome ADD COLUMN IF NOT EXISTS source VARCHAR DEFAULT 'real'")
+        self.con.execute(
+            "ALTER TABLE signal_outcome ADD COLUMN IF NOT EXISTS is_paper BOOLEAN DEFAULT FALSE")
 
     def close(self) -> None:
         self.con.close()
@@ -97,6 +102,27 @@ class PITStore:
         sql = f"SELECT * FROM fund_holding WHERE announce_date <= CAST(? AS DATE){extra}"
         return self.query(sql, params)
 
+    def sample_overview(self, *, include_returns: bool = False) -> dict[str, Any]:
+        frame = self.query(
+            "SELECT source, COUNT(*) AS n, "
+            "SUM(CASE WHEN ret > 0 THEN 1 ELSE 0 END) AS wins FROM signal_outcome "
+            "GROUP BY source")
+        result = {str(row["source"]): {
+            "samples": int(row["n"]), "wins": int(row["wins"] or 0),
+        } for _, row in frame.iterrows()}
+        real = result.get("real", {}).get("samples", 0)
+        overview = {
+            "by_source": result, "real_samples": real,
+            "backtest_samples": result.get("backtest", {}).get("samples", 0),
+            "ready_for_live": real >= 30,
+            "remaining_real_samples": max(0, 30 - real),
+        }
+        if include_returns:
+            rows = self.query(
+                "SELECT ret FROM signal_outcome WHERE ret IS NOT NULL ORDER BY trade_date")
+            overview["returns"] = [float(v) for v in rows["ret"]]
+        return overview
+
     def save_scores(self, trade_date: str, scores: list[dict]) -> int:
         if not scores:
             return 0
@@ -142,18 +168,19 @@ class PITStore:
 
     # ---------- 信号样本台账：用户上报成交后沉淀胜率与盈亏比 ----------
     def save_signal_outcome(self, trade_date: str, code: str, strategy_id: str,
-                            entry_price: float, exit_price: float,
-                            held_days: int) -> int:
+                            entry_price: float, exit_price: float, held_days: int,
+                            *, source: str = "real", is_paper: bool = False) -> int:
         ret = exit_price / entry_price - 1 if entry_price > 0 else 0.0
         return self.upsert("signal_outcome", pd.DataFrame([{
             "trade_date": trade_date, "code": code, "strategy_id": strategy_id,
             "entry_price": entry_price, "exit_price": exit_price,
             "ret": ret, "held_days": held_days,
+            "source": source, "is_paper": is_paper,
         }]), ["trade_date", "code", "strategy_id"])
 
     def signal_statistics(self, code: str, strategy_id: str | None = None,
                           as_of: str | None = None) -> dict[str, Any]:
-        sql = "SELECT ret, held_days FROM signal_outcome WHERE code = ?"
+        sql = "SELECT ret, held_days, source FROM signal_outcome WHERE code = ?"
         params: list[Any] = [code]
         if strategy_id:
             sql += " AND strategy_id = ?"
@@ -162,18 +189,34 @@ class PITStore:
             sql += " AND trade_date <= ?"
             params.append(as_of)
         frame = self.query(sql, params)
+        empty = {
+            "samples": 0, "wins": 0, "payoff_ratio": 0.0, "avg_ret": 0.0,
+            "real_samples": 0, "backtest_samples": 0,
+            "sample_source": "none", "confidence_cap": 1.0,
+        }
         if frame.empty:
-            return {"samples": 0, "wins": 0, "payoff_ratio": 0.0, "avg_ret": 0.0}
+            return empty
         returns = frame["ret"].dropna()
+        if returns.empty:
+            return empty
         wins = int((returns > 0).sum())
         losses = int((returns < 0).sum())
         avg_win = float(returns[returns > 0].mean()) if wins else 0.0
         avg_loss = abs(float(returns[returns < 0].mean())) if losses else 0.0
+        real = frame[frame["source"] == "real"]
+        backtest = frame[frame["source"] == "backtest"]
+        real_count, backtest_count = len(real), len(backtest)
+        source_label = ("real" if real_count >= 30 else
+                        "mixed" if real_count > 0 and backtest_count > 0 else
+                        "backtest" if backtest_count > 0 else "none")
         return {
             "samples": int(len(returns)), "wins": wins,
             "payoff_ratio": avg_win / avg_loss if avg_loss > 0 else 0.0,
-            "avg_ret": float(returns.mean()) if len(returns) else 0.0,
-            "avg_held_days": float(frame["held_days"].mean()) if "held_days" in frame else 0.0,
+            "avg_ret": float(returns.mean()),
+            "avg_held_days": float(frame["held_days"].mean()),
+            "real_samples": real_count, "backtest_samples": backtest_count,
+            "sample_source": source_label,
+            "confidence_cap": 1.0 if real_count >= 30 else 0.70,
         }
 
 

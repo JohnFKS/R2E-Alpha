@@ -46,6 +46,8 @@ pre{white-space:pre-wrap;font-size:.8rem;max-height:260px;overflow:auto}
 <div class="card"><h3>观察池</h3><div id="watchlist">—</div></div>
 <div class="card"><h3>资金预警</h3><div id="alerts">—</div></div>
 <div class="card"><h3>Agent 结论</h3><div id="agents">—</div></div>
+<div class="card"><h3>新手引导</h3><div id="newcomer">—</div></div>
+<div class="card"><h3>样本进度</h3><div id="samples">—</div></div>
 </div>
 <p class="note">仅投研辅助，不构成投资建议；条件单须人工复核，资金流只做验证。</p>
 <script>
@@ -66,7 +68,15 @@ function load(){{
   document.getElementById('watchlist').innerHTML=table(data.watchlist.map(x=>[x.stock_code,(x.reasons||[]).join('; ')]),['标的','原因']);
   document.getElementById('alerts').innerHTML=table(data.alerts.map(x=>[x.stock_code,x.alert_type,x.action]),['标的','类型','动作']);
   document.getElementById('agents').innerHTML='<pre>'+esc(JSON.stringify(data.agents,null,2))+'</pre>';
+  const s=data.sample_stats||{{}};
+  document.getElementById('samples').innerHTML=table([
+    ['真实样本',s.real_samples||0],['回测样本',s.backtest_samples||0],
+    ['可实盘',s.ready_for_live?'是':'否'],['还差',s.remaining_real_samples||0]
+  ],['项目','数值']);
  }}).catch(e=>document.getElementById('status').textContent='错误: '+e);
+ fetch('/api/newcomer').then(r=>r.json()).then(n=>{{
+  document.getElementById('newcomer').innerHTML='<p><b>'+esc(n.stage)+'</b></p><p>'+esc(n.next_action)+'</p>';
+ }});
 }}
 window.onload=load;
 </script></body></html>"""
@@ -131,14 +141,20 @@ class _Handler(BaseHTTPRequestHandler):
         if parsed.path == "/api/health":
             self._json(AStockDataSource(tdx=None).health())
             return
+        if parsed.path == "/api/newcomer":
+            from ..guides import readiness  # noqa: PLC0415
+            self._json(readiness(PITStore()))
+            return
         if parsed.path in ("/api/report", "/api/html"):
             try:
                 bundle = state.build(date, codes, cash, fund_period)
             except Exception as exc:  # noqa: BLE001
                 self._json({"error": f"{type(exc).__name__}: {exc}"})
                 return
+            sample_stats = PITStore().sample_overview(include_returns=True)
             if parsed.path == "/api/html":
-                self._send(render_html(bundle).encode("utf-8"), "text/html; charset=utf-8")
+                self._send(render_html(bundle, sample_stats=sample_stats).encode("utf-8"),
+                           "text/html; charset=utf-8")
                 return
             agents = ({name: {"conclusion": out.get("conclusion"),
                               "confidence": out.get("confidence"),
@@ -150,7 +166,7 @@ class _Handler(BaseHTTPRequestHandler):
                 "trade_date": bundle.trade_date, "cards": bundle.signal_cards,
                 "orders": [o.to_dict() for o in bundle.orders],
                 "watchlist": bundle.watchlist, "alerts": bundle.alerts,
-                "agents": agents,
+                "agents": agents, "sample_stats": sample_stats,
             })
             return
         self._json({"error": "not found"})

@@ -71,6 +71,10 @@ class DailyRunner:
             "signal_stats_passed": stats_passed,
             "target_weight": float(row.get("target_weight", 0.05)),
         })
+        cap = float(row.get("confidence_cap", 1.0))
+        if cap < 1:
+            signal["confidence"] = min(float(signal["confidence"]), cap)
+            signal["cold_start"] = True
         return signal
 
     def run(self, research_rows: list[dict[str, Any]], trade_date: str,
@@ -100,7 +104,9 @@ class DailyRunner:
                 "name": row.get("name", ""),
                 "strategy_id": strategy,
                 "composite_score": fused["composite_score"],
-                "confidence": fused["confidence"],
+                "confidence": signal["confidence"],
+                "cold_start": bool(signal.get("cold_start")),
+                "sample_source": signal.get("sample_source"),
                 "strategy_scores": fused["strategy_scores"],
                 "evidence": fused["evidence"],
                 "risk_flags": fused["risk_flags"],

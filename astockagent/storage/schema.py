@@ -109,6 +109,7 @@ DDL: dict[str, str] = {
         CREATE TABLE IF NOT EXISTS signal_outcome (
             trade_date DATE NOT NULL, code VARCHAR NOT NULL, strategy_id VARCHAR NOT NULL,
             entry_price DOUBLE, exit_price DOUBLE, ret DOUBLE, held_days BIGINT,
+            source VARCHAR DEFAULT 'real', is_paper BOOLEAN DEFAULT FALSE,
             PRIMARY KEY (trade_date, code, strategy_id)
         )""",
 }

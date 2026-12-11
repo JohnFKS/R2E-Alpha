@@ -74,7 +74,44 @@ def main() -> None:
     first.add_argument("--cash", type=float, default=1000000.0)
     first.add_argument("--output")
 
+    cold = sub.add_parser("cold-start", help="生成 PIT 回测冷启动样本（非真实成交）")
+    cold.add_argument("--codes", required=True)
+    cold.add_argument("--strategy", default="multi_factor",
+                      choices=["multi_factor", "growth_momentum", "buffett_value"])
+    cold.add_argument("--start", default="2018-01-01")
+    cold.add_argument("--end", default="2026-12-10")
+    cold.add_argument("--store", default=".cache/astockagent/pit.duckdb")
+
+    newcomer = sub.add_parser("newcomer", help="新手引导与样本就绪度检查")
+    newcomer.add_argument("--store", default=".cache/astockagent/pit.duckdb")
+
     args = parser.parse_args()
+
+    if args.cmd == "newcomer":
+        from .guides import readiness, render_guide  # noqa: PLC0415
+        from .storage import PITStore  # noqa: PLC0415
+        print(render_guide(readiness(PITStore(args.store))))
+        return
+
+    if args.cmd == "cold-start":
+        from .backtest import ColdStartEngine  # noqa: PLC0415
+        from .datasource import AStockDataSource  # noqa: PLC0415
+        from .storage import PITStore  # noqa: PLC0415
+        store = PITStore(args.store)
+        engine = ColdStartEngine(AStockDataSource(tdx=None), store)
+        summary = []
+        for code in [c.strip() for c in args.codes.split(",") if c.strip()]:
+            outcomes = engine.generate(
+                code, args.strategy, start=args.start, end=args.end)
+            summary.append({
+                "code": code, "strategy": args.strategy, "samples": len(outcomes),
+                "win_rate": round(sum(1 for o in outcomes if o["ret"] > 0) / len(outcomes), 4)
+                if outcomes else 0,
+                "avg_ret": round(sum(o["ret"] for o in outcomes) / len(outcomes), 4)
+                if outcomes else 0,
+            })
+        print(json.dumps(summary, ensure_ascii=False, indent=2))
+        return
 
     if args.cmd == "health":
         from .datasource import AStockDataSource  # noqa: PLC0415
@@ -111,7 +148,8 @@ def main() -> None:
                 + report
             )
         if args.output:
-            save_html(bundle, args.output)
+            save_html(bundle, args.output,
+                      sample_stats=store.sample_overview(include_returns=True))
             Path(str(args.output) + ".txt").write_text(report, encoding="utf-8")
             print(f"已写入 {args.output} 与 {args.output}.txt")
         else:
